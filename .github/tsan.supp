@@ -1,0 +1,2 @@
+# libjuice v1.7.4 lazily initializes its static CRC32 lookup table without synchronization.
+race:juice_crc32

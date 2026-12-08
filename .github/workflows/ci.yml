@@ -13,15 +13,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - os: windows-2022
             preset: windows-x64-release
             build_dir: build/windows-x64-release
             extra_ctest_args: -C Release
+            extra_docs_args: "--compile-examples"
             adapter_exe: build/windows-x64-release/Release/juice-ice-adapter.exe
           - os: ubuntu-latest
             preset: linux-release
             build_dir: build/linux-release
             extra_ctest_args: ""
+            extra_docs_args: ""
             adapter_exe: build/linux-release/juice-ice-adapter
 
     runs-on: ${{ matrix.os }}
@@ -50,7 +52,7 @@ jobs:
         run: go test -v ./...
 
       - name: Check docs
-        run: python scripts/check-docs.py --compile-examples
+        run: python scripts/check-docs.py ${{ matrix.extra_docs_args }}
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -66,7 +68,7 @@ jobs:
           - preset: linux-asan
             env_vars: "ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
           - preset: linux-tsan
-            env_vars: "TSAN_OPTIONS=halt_on_error=1"
+            env_vars: "TSAN_OPTIONS=halt_on_error=1:suppressions=${{ github.workspace }}/.github/tsan.supp"
 
     runs-on: ubuntu-latest
 
@@ -83,7 +85,7 @@ jobs:
         run: ${{ matrix.env_vars }} ctest --test-dir build/${{ matrix.preset }} --timeout 60 --output-on-failure
 
   net-compat:
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
       ADAPTER_VERSION: "3.3.14"
 
