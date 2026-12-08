@@ -16,6 +16,7 @@
 - [Test code that uses Bridge](guides/test-with-bridge.md) — drive `Bridge` synchronously in unit and integration tests without leaking sockets.
 - [Force TURN relay connections](guides/force-relay.md) — restrict ICE connectivity to TURN relay candidates.
 - [E2E tests and telemetry](guides/e2e-and-telemetry.md) — run cross-compatibility, impairment, and real-game tests and export JSONL metrics.
+- [Duplicate-ms test plan](guides/duplicate-ms-test-plan.md) — evaluation plan for measuring `--duplicate-ms 20` effectiveness and TURN relay auto-skip.
 
 ## Reference
 

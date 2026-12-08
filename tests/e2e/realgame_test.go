@@ -356,8 +356,12 @@ func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
 	pA.rpc.SetOnNotify(makeHandler(1, &stateA, &stateB, true))
 	pB.rpc.SetOnNotify(makeHandler(2, &stateB, &stateA, false))
 
-	_, _ = pA.rpc.Call("setLobbyInitMode", "auto")
-	_, _ = pB.rpc.Call("setLobbyInitMode", "auto")
+	if _, err := pA.rpc.Call("setLobbyInitMode", "auto"); err != nil {
+		t.Fatalf("pA setLobbyInitMode: %v", err)
+	}
+	if _, err := pB.rpc.Call("setLobbyInitMode", "auto"); err != nil {
+		t.Fatalf("pB setLobbyInitMode: %v", err)
+	}
 
 	logDir := t.TempDir()
 	logA := filepath.Join(logDir, "realgame-dup-1.log")
@@ -373,9 +377,15 @@ func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
 		t.Fatalf("games did not reach Lobby (A=%v, B=%v)", stateA.states, stateB.states)
 	}
 
-	_, _ = pA.rpc.Call("hostGame", "SCMP_009")
-	_, _ = pA.rpc.Call("connectToPeer", pB.login, pB.uid, true)
-	_, _ = pB.rpc.Call("joinGame", pA.login, pA.uid)
+	if _, err := pA.rpc.Call("hostGame", "SCMP_009"); err != nil {
+		t.Fatalf("hostGame: %v", err)
+	}
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatalf("connectToPeer: %v", err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatalf("joinGame: %v", err)
+	}
 
 	pumpDone := make(chan struct{})
 	go func() {
@@ -413,10 +423,14 @@ func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
 	t.Log("Both real games launched under 5% loss with --duplicate-ms 20; holding 15s...")
 	time.Sleep(15 * time.Second)
 
+	rec := NewMetricsRecorder("RealGameJuiceDuplicateMsUnderLoss")
+	defer rec.Close()
+
+	var totalNetWarnings int
 	for _, lp := range []string{logA, logB} {
 		data, err := os.ReadFile(lp)
 		if err != nil {
-			continue
+			t.Fatalf("expected game log %s: %v", lp, err)
 		}
 		text := string(data)
 		for _, bad := range []string{"LOBBY: lost connection", "host disconnected", "we've been ejected", "DESYNC", "desynced"} {
@@ -424,7 +438,18 @@ func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
 				t.Fatalf("unexpected error %q in %s", bad, lp)
 			}
 		}
+		for _, warn := range []string{"sim_stall", "Connection to", "timed out", "stalled"} {
+			totalNetWarnings += strings.Count(text, warn)
+		}
 	}
+	st := proxy.Stats()
+	rec.Record("summary", 0, "juice+dup20", map[string]any{
+		"net_warnings": totalNetWarnings,
+		"proxy_in":     st.PktsIn,
+		"proxy_out":    st.PktsOut,
+		"proxy_drop":   st.PktsDropped,
+		"proxy_bytes":  st.BytesIn,
+	}, float64(totalNetWarnings))
 
 	_, _ = pA.rpc.Call("quit")
 	_, _ = pB.rpc.Call("quit")

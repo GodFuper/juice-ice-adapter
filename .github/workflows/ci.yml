@@ -18,12 +18,14 @@ jobs:
             build_dir: build/windows-x64-release
             extra_ctest_args: -C Release
             extra_docs_args: "--compile-examples"
+            extra_go_test_args: ""
             adapter_exe: build/windows-x64-release/Release/juice-ice-adapter.exe
           - os: ubuntu-latest
             preset: linux-release
             build_dir: build/linux-release
             extra_ctest_args: ""
             extra_docs_args: ""
+            extra_go_test_args: "-race"
             adapter_exe: build/linux-release/juice-ice-adapter
 
     runs-on: ${{ matrix.os }}
@@ -49,7 +51,7 @@ jobs:
         env:
           JUICE_ADAPTER_EXE: ${{ github.workspace }}/${{ matrix.adapter_exe }}
         working-directory: tests/e2e
-        run: go test -v ./...
+        run: go test ${{ matrix.extra_go_test_args }} -v ./...
 
       - name: Check docs
         run: python scripts/check-docs.py ${{ matrix.extra_docs_args }}

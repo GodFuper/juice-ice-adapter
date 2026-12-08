@@ -134,7 +134,7 @@ A **Peer Session** ([`PeerSession`](reference.md#peersession)) pairs one local U
 <details>
 <summary>Aside: Echo Packets and connectivity probing</summary>
 
-Before forwarding game traffic, [`PeerSession`](reference.md#peersession) periodically sends an **Echo Packet** built with [`EncodeEchoPacket`](reference.md#encodeechopacket) over the ICE link. Incoming datagrams matching [`IsEchoPacket`](reference.md#isechopacket) are echoed or measured for RTT and dropped before reaching Forged Alliance's [Lobby Port](reference.md#--lobby-port). Any incoming game datagram also refreshes the peer keepalive timer so loss of echo packets alone does not trigger a spurious ICE restart, and [`--duplicate-ms`](reference.md#--duplicate-ms) can optionally resend each outgoing game datagram after a short delay on lossy networks.
+Before forwarding game traffic, [`PeerSession`](reference.md#peersession) periodically sends an **Echo Packet** built with [`EncodeEchoPacket`](reference.md#encodeechopacket) over the ICE link. Incoming datagrams matching [`IsEchoPacket`](reference.md#isechopacket) are echoed or measured for RTT and dropped before reaching Forged Alliance's [Lobby Port](reference.md#--lobby-port). Any incoming game datagram also refreshes the peer keepalive timer so loss of echo packets alone does not trigger a spurious ICE restart, and [`--duplicate-ms`](reference.md#--duplicate-ms) (disabled by default; when enabled with `0`–`500` ms on direct ICE links and automatically disabled on TURN `relay` candidates) resends each outgoing game datagram after a short delay to reduce lockstep stalls on lossy networks.
 
 </details>
 

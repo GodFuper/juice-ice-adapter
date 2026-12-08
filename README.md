@@ -3,12 +3,22 @@
 Standalone clean-room C++20 replacement for FAF's `java-ice-adapter` built on top of `libjuice`.
 Designed to be wire-compatible with vanilla **Forged Alliance** and FAF clients via GPGNet, JSON-RPC 2.0, and local UDP loopback relays.
 
+## Key Advantages over `faf-ice-adapter.jar`
+
+- **Zero Java/JRE dependency & tiny footprint:** standalone native binary (`~660 KB`, static CRT on Windows) using **~5.6 MB RAM** vs **~224–231 MB RAM** for `faf-ice-adapter.jar` (**~40× less memory**).
+- **~5× faster startup & ~5–34× faster link setup:** RPC ready in **106–114 ms** (vs **506–624 ms**) and ICE link setup in **~99 ms** direct / **~648 ms** relay (vs **~3.2–3.35 s**), avoiding `ice4j`'s multi-second external STUN gathering stalls (`~14.6 s` in mixed `jar ↔ juice` compat runs vs `~0.9–1.5 s` in `juice ↔ juice`).
+- **Sub-millisecond adapter data plane:** **0.14–0.34 ms** local loopback RTT in `juice ↔ juice` direct and TURN relay tests (vs **0.95–2.68 ms** in `jar ↔ juice` compat and **75–95 ms** in `jar` benchmark runs), with lower tail spikes under severe impairment (`384–385 ms` max RTT vs `545–883 ms` under 150 ms ± 50 ms, 5% loss, 2 s partition).
+- **1 ms Windows timer & packet-loss resilience:** `timeBeginPeriod(1)` with a 2 ms `WSAPoll` loop, automatic ICE restart on echo/data timeout, and optional `--duplicate-ms 20` (disabled `-1` by default; auto-skipped on TURN `relay`), cutting simulated 10% packet loss from **28** down to **3** lost pings in E2E tests.
+- **Embeddable C++20 core:** use as a drop-in CLI process or link `native_ice_core` directly into C++20 applications without IPC overhead.
+
+See [E2E tests and telemetry](docs/guides/e2e-and-telemetry.md) for benchmark methodology and charts.
+
 ## Download
 
 Prebuilt binaries with static CRT (Windows x64) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/GodFuper/juice-ice-adapter/releases):
 
-- **Windows x64:** `juice-ice-adapter.exe` (standalone binary, no runtime DLL dependencies)
-- **Linux x64:** `juice-ice-adapter-<tag>-linux-x64.tar.gz`
+- **Windows x64:** `juice-ice-adapter-<tag>-windows-x64.exe` (standalone binary, no runtime DLL dependencies)
+- **Linux x64:** `juice-ice-adapter-<tag>-linux-x64` (standalone binary; run `chmod +x` after manual download)
 
 ## Build
 
@@ -26,14 +36,14 @@ ctest --test-dir build/windows-x64-release -C Release --output-on-failure
 ```text
 juice-ice-adapter --id <player_id> --login <login> --rpc-port <port> --gpgnet-port <port>
                   [--game-id <id>] [--lobby-port <port>] [--force-relay]
-                  [--duplicate-ms <ms>] [--bind-address <ip>]
+                  [--duplicate-ms <ms|off>] [--bind-address <ip>]
                   [--game-address <ip>] [--log-file <path>]
 ```
 
 ## CI & Releases
 
 - **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** runs `build-and-test` (`windows-2022` and `ubuntu-latest`, including `ctest`, Go E2E suite, and `scripts/check-docs.py`) and `sanitizers` (`linux-asan` / `linux-tsan`) on every push/PR to `master`. The `net-compat` job (`faf-ice-adapter.jar` compatibility matrix) is triggered manually via `workflow_dispatch`.
-- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** triggered by pushing a `v*` tag or via `workflow_dispatch`; builds, tests, and publishes `juice-ice-adapter.exe`, `juice-ice-adapter-<tag>-linux-x64.tar.gz`, and `SHA256SUMS.txt` to GitHub Releases.
+- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** triggered by pushing a `v*` tag or via `workflow_dispatch`; builds, tests, and publishes `juice-ice-adapter-<tag>-windows-x64.exe`, `juice-ice-adapter-<tag>-linux-x64`, and `SHA256SUMS.txt` to GitHub Releases.
 
 ## Documentation
 

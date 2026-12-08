@@ -7,4 +7,5 @@ out/
 *.log
 .env
 .superpowers/
+.agents/
 tests/e2e/results/

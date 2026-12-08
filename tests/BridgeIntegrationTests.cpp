@@ -548,7 +548,7 @@ TEST(BridgeIntegrationTests, ConnectToPeerSkipsFailedPeerStart)
 TEST(BridgeIntegrationTests, ParseBridgeArgsParsesDuplicateMs)
 {
   const char* argvDefault[] = {"juice-ice-adapter"};
-  EXPECT_EQ(ParseBridgeArgs(1, const_cast<char**>(argvDefault)).duplicateMs, 20);
+  EXPECT_EQ(ParseBridgeArgs(1, const_cast<char**>(argvDefault)).duplicateMs, -1);
 
   const char* argvValid[] = {"juice-ice-adapter", "--duplicate-ms", "35"};
   EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvValid)).duplicateMs, 35);
@@ -561,4 +561,34 @@ TEST(BridgeIntegrationTests, ParseBridgeArgsParsesDuplicateMs)
 
   const char* argvOff[] = {"juice-ice-adapter", "--duplicate-ms", "off"};
   EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvOff)).duplicateMs, -1);
+
+  const char* argvZero[] = {"juice-ice-adapter", "--duplicate-ms", "0"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvZero)).duplicateMs, 0);
+
+  const char* argvMax[] = {"juice-ice-adapter", "--duplicate-ms", "500"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvMax)).duplicateMs, 500);
+
+  const char* argvInvalid[] = {"juice-ice-adapter", "--duplicate-ms", "abc"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvInvalid)).duplicateMs, -1);
+
+  const char* argvTrailing[] = {"juice-ice-adapter", "--duplicate-ms"};
+  EXPECT_EQ(ParseBridgeArgs(2, const_cast<char**>(argvTrailing)).duplicateMs, -1);
+}
+
+TEST(BridgeIntegrationTests, BridgeRunStartsAndStopsCleanly)
+{
+  ASSERT_TRUE(SocketsInit());
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "RunTest";
+  Bridge bridge(opts, log);
+
+  std::thread t([&]() {
+    EXPECT_EQ(bridge.Run(), 0);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  bridge.RequestStop();
+  t.join();
+  EXPECT_TRUE(bridge.IsStopped());
 }

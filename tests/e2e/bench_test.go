@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -45,9 +46,9 @@ func runSingleBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 	}
 
 	tStart := time.Now()
-	var pA, pB *playerHarness
-	forwardIce := func(target **playerHarness, fromID int64, payload json.RawMessage) {
-		dst := *target
+	var ptrA, ptrB atomic.Pointer[playerHarness]
+	forwardIce := func(target *atomic.Pointer[playerHarness], fromID int64, payload json.RawMessage) {
+		dst := target.Load()
 		if dst == nil {
 			return
 		}
@@ -56,14 +57,16 @@ func runSingleBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 		dst.mu.Unlock()
 	}
 
-	pA = startPlayerAdapter(t, ctx, kind, 1, "Alpha", forceRelay, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pB, 1, payload)
+	pA := startPlayerAdapter(t, ctx, kind, 1, "Alpha", forceRelay, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrB, 1, payload)
 	})
+	ptrA.Store(pA)
 	rpcReadyMsA := time.Since(tStart).Milliseconds()
 	tBStart := time.Now()
-	pB = startPlayerAdapter(t, ctx, kind, 2, "Bravo", forceRelay, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pA, 2, payload)
+	pB := startPlayerAdapter(t, ctx, kind, 2, "Bravo", forceRelay, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrA, 2, payload)
 	})
+	ptrB.Store(pB)
 	rpcReadyMsB := time.Since(tBStart).Milliseconds()
 
 	for _, p := range []*playerHarness{pA, pB} {
@@ -88,9 +91,15 @@ func runSingleBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 	}
 
 	tLinkStart := time.Now()
-	_, _ = pA.rpc.Call("hostGame", "scmp_009")
-	_, _ = pA.rpc.Call("connectToPeer", pB.login, pB.uid, true)
-	_, _ = pB.rpc.Call("joinGame", pA.login, pA.uid)
+	if _, err := pA.rpc.Call("hostGame", "scmp_009"); err != nil {
+		t.Fatalf("hostGame: %v", err)
+	}
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatalf("connectToPeer: %v", err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatalf("joinGame: %v", err)
+	}
 
 	pumpDone := make(chan struct{})
 	go func() {
@@ -189,9 +198,9 @@ func runImpairBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 	}
 	defer proxy.Close()
 
-	var pA, pB *playerHarness
-	forwardIce := func(target **playerHarness, fromID int64, fromA bool, payload json.RawMessage) {
-		dst := *target
+	var ptrA, ptrB atomic.Pointer[playerHarness]
+	forwardIce := func(target *atomic.Pointer[playerHarness], fromID int64, fromA bool, payload json.RawMessage) {
+		dst := target.Load()
 		if dst == nil {
 			return
 		}
@@ -201,12 +210,14 @@ func runImpairBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 		dst.mu.Unlock()
 	}
 
-	pA = startPlayerAdapter(t, ctx, kind, 1, "Alpha", false, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pB, 1, true, payload)
+	pA := startPlayerAdapter(t, ctx, kind, 1, "Alpha", false, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrB, 1, true, payload)
 	})
-	pB = startPlayerAdapter(t, ctx, kind, 2, "Bravo", false, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pA, 2, false, payload)
+	ptrA.Store(pA)
+	pB := startPlayerAdapter(t, ctx, kind, 2, "Bravo", false, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrA, 2, false, payload)
 	})
+	ptrB.Store(pB)
 
 	for _, p := range []*playerHarness{pA, pB} {
 		if _, err := p.rpc.Call("setLobbyInitMode", "normal"); err != nil {
@@ -224,9 +235,15 @@ func runImpairBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 		}
 	}
 
-	_, _ = pA.rpc.Call("hostGame", "scmp_009")
-	_, _ = pA.rpc.Call("connectToPeer", pB.login, pB.uid, true)
-	_, _ = pB.rpc.Call("joinGame", pA.login, pA.uid)
+	if _, err := pA.rpc.Call("hostGame", "scmp_009"); err != nil {
+		t.Fatalf("hostGame: %v", err)
+	}
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatalf("connectToPeer: %v", err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatalf("joinGame: %v", err)
+	}
 
 	pumpDone := make(chan struct{})
 	go func() {
@@ -263,12 +280,15 @@ func runImpairBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 		t.Fatal(err)
 	}
 
-	// Phase 1: faf-re worst profile (150ms latency, +-50ms jitter, 5% loss) for 8s
+	// Phase 1: worst profile (150ms latency, +-50ms jitter, 5% loss) for 8s
 	proxy.SetConfig(ImpairConfig{
 		Latency: 150 * time.Millisecond,
 		Jitter:  50 * time.Millisecond,
 		Loss:    0.05,
 	})
+	pA.game.ResetMetrics()
+	pB.game.ResetMetrics()
+	stBefore := proxy.Stats()
 	startA := pA.game.Metrics(pB.uid)
 	startB := pB.game.Metrics(pA.uid)
 	time.Sleep(8 * time.Second)
@@ -284,6 +304,15 @@ func runImpairBench(t *testing.T, rec *MetricsRecorder, label string, kind adapt
 		Loss:    0.05,
 	})
 	time.Sleep(3 * time.Second)
+
+	stAfter := proxy.Stats()
+	if stAfter.RewriteErrors > 0 {
+		t.Fatalf("%s: ImpairProxy had %d candidate rewrite errors", label, stAfter.RewriteErrors)
+	}
+	if stAfter.PktsIn <= stBefore.PktsIn || stAfter.PktsDropped <= stBefore.PktsDropped {
+		t.Fatalf("%s: ImpairProxy was bypassed! (PktsIn delta=%d, PktsDropped delta=%d)",
+			label, stAfter.PktsIn-stBefore.PktsIn, stAfter.PktsDropped-stBefore.PktsDropped)
+	}
 
 	endA := pA.game.Metrics(pB.uid)
 	endB := pB.game.Metrics(pA.uid)

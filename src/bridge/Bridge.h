@@ -24,7 +24,7 @@ namespace native_ice::bridge
     std::uint16_t gpgnetPort = 0;
     std::uint16_t lobbyPort = 0; // 0: pick free UDP port in 20000+ range
     bool forceRelay = false;
-    int duplicateMs = 20; // -1: off, 0..500: resend UDP payload copy after N ms (auto-skipped on relay)
+    int duplicateMs = -1; // -1: off (default), 0..500: resend UDP payload copy after N ms (auto-skipped on relay)
     std::string bindAddress;
     std::string gameAddress = "127.0.0.1";
     std::string logPath;

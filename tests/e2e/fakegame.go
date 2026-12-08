@@ -6,11 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// FakeGameOptions configures FakeGame packet cadence and payload size.
+type FakeGameOptions struct {
+	PingInterval time.Duration // default 100ms
+	PayloadBytes int           // optional minimum payload size in bytes
+}
 
 // PeerMetrics summarizes UDP ping/pong health for one remote peer.
 type PeerMetrics struct {
@@ -20,29 +27,42 @@ type PeerMetrics struct {
 	Heard  uint64
 	Up     bool
 	AvgRtt time.Duration
+	P50Rtt time.Duration
+	P95Rtt time.Duration
+	P99Rtt time.Duration
 	MaxRtt time.Duration
+	Frozen time.Duration // cumulative stall time beyond expected beat cadence
+	Pauses uint64        // gaps >= 150ms between consecutive unique pings
 }
 
 type fakePeer struct {
-	uid      int64
-	addr     *net.UDPAddr
-	sent     uint64
-	inflight map[uint64]time.Time
-	lost     uint64
-	up       bool
-	heard    uint64
-	acked    uint64
-	rttSum   time.Duration
-	rttMax   time.Duration
+	uid         int64
+	addr        *net.UDPAddr
+	sent        uint64
+	inflight    map[uint64]time.Time
+	lost        uint64
+	up          bool
+	heard       uint64
+	maxHeardSeq uint64
+	seenSeq     map[uint64]struct{}
+	lastHeardAt time.Time
+	frozen      time.Duration
+	pauses      uint64
+	acked       uint64
+	rttSum      time.Duration
+	rttMax      time.Duration
+	rtts        []time.Duration
 }
 
 // FakeGame emulates Forged Alliance's GPGNet + UDP loopback traffic for one player.
 type FakeGame struct {
-	uid   int64
-	conn  net.Conn
-	mu    sync.Mutex
-	udp   *net.UDPConn
-	peers map[int64]*fakePeer
+	uid          int64
+	conn         net.Conn
+	pingInterval time.Duration
+	payloadBytes int
+	mu           sync.Mutex
+	udp          *net.UDPConn
+	peers        map[int64]*fakePeer
 
 	lobbyReady   chan struct{}
 	launchedCh   chan struct{}
@@ -51,6 +71,13 @@ type FakeGame struct {
 }
 
 func StartFakeGame(ctx context.Context, gpgPort int, uid int64) (*FakeGame, error) {
+	return StartFakeGameWithOptions(ctx, gpgPort, uid, FakeGameOptions{})
+}
+
+func StartFakeGameWithOptions(ctx context.Context, gpgPort int, uid int64, opts FakeGameOptions) (*FakeGame, error) {
+	if opts.PingInterval <= 0 {
+		opts.PingInterval = 100 * time.Millisecond
+	}
 	var conn net.Conn
 	var err error
 	addr := fmt.Sprintf("127.0.0.1:%d", gpgPort)
@@ -68,6 +95,8 @@ func StartFakeGame(ctx context.Context, gpgPort int, uid int64) (*FakeGame, erro
 	g := &FakeGame{
 		uid:          uid,
 		conn:         conn,
+		pingInterval: opts.PingInterval,
+		payloadBytes: opts.PayloadBytes,
 		peers:        make(map[int64]*fakePeer),
 		lobbyReady:   make(chan struct{}),
 		launchedCh:   make(chan struct{}),
@@ -110,6 +139,18 @@ func (g *FakeGame) WaitLaunched(timeout time.Duration) error {
 	}
 }
 
+func (g *FakeGame) ResetMetrics() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, p := range g.peers {
+		p.rtts = nil
+		p.rttSum = 0
+		p.rttMax = 0
+		p.frozen = 0
+		p.pauses = 0
+	}
+}
+
 func (g *FakeGame) Metrics(remoteUID int64) PeerMetrics {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -124,9 +165,20 @@ func (g *FakeGame) Metrics(remoteUID int64) PeerMetrics {
 			lost++
 		}
 	}
-	var avg time.Duration
+	var avg, p50, p95, p99 time.Duration
 	if p.acked > 0 {
 		avg = p.rttSum / time.Duration(p.acked)
+	}
+	if len(p.rtts) > 0 {
+		sorted := slices.Clone(p.rtts)
+		slices.Sort(sorted)
+		pct := func(q float64) time.Duration {
+			idx := int(float64(len(sorted)-1) * q)
+			return sorted[idx]
+		}
+		p50 = pct(0.50)
+		p95 = pct(0.95)
+		p99 = pct(0.99)
 	}
 	return PeerMetrics{
 		Sent:   p.sent,
@@ -135,7 +187,12 @@ func (g *FakeGame) Metrics(remoteUID int64) PeerMetrics {
 		Heard:  p.heard,
 		Up:     p.up,
 		AvgRtt: avg,
+		P50Rtt: p50,
+		P95Rtt: p95,
+		P99Rtt: p99,
 		MaxRtt: p.rttMax,
+		Frozen: p.frozen,
+		Pauses: p.pauses,
 	}
 }
 
@@ -187,6 +244,7 @@ func (g *FakeGame) gpgReadLoop(ctx context.Context) {
 				uid:      int64(peerID),
 				addr:     udpAddr,
 				inflight: make(map[uint64]time.Time),
+				seenSeq:  make(map[uint64]struct{}),
 			}
 			g.mu.Unlock()
 
@@ -205,7 +263,7 @@ func (g *FakeGame) gpgReadLoop(ctx context.Context) {
 }
 
 func (g *FakeGame) pingLoop(ctx context.Context) {
-	t := time.NewTicker(100 * time.Millisecond)
+	t := time.NewTicker(g.pingInterval)
 	defer t.Stop()
 	for {
 		select {
@@ -231,6 +289,9 @@ func (g *FakeGame) pingLoop(ctx context.Context) {
 			p.sent++
 			p.inflight[p.sent] = now
 			pkt := fmt.Sprintf("P %d %d %d", g.uid, p.sent, now.UnixNano())
+			if g.payloadBytes > len(pkt)+1 {
+				pkt += " " + strings.Repeat("x", g.payloadBytes-len(pkt)-1)
+			}
 			_, _ = udp.WriteToUDP([]byte(pkt), p.addr)
 		}
 		g.mu.Unlock()
@@ -249,25 +310,54 @@ func (g *FakeGame) udpReadLoop(ctx context.Context, udp *net.UDPConn) {
 			continue
 		}
 		fields := strings.Fields(string(buf[:n]))
-		if len(fields) != 4 {
+		if len(fields) < 4 {
 			continue
 		}
 		sender, _ := strconv.ParseInt(fields[1], 10, 64)
-		sentAt, _ := strconv.ParseInt(fields[3], 10, 64)
 
 		g.mu.Lock()
 		p := g.peers[sender]
+		now := time.Now()
 		switch fields[0] {
 		case "P":
+			seq, _ := strconv.ParseUint(fields[2], 10, 64)
+			isDup := false
 			if p != nil {
-				p.heard++
+				if _, seen := p.seenSeq[seq]; seen || (p.maxHeardSeq > 1024 && seq < p.maxHeardSeq-1024) {
+					isDup = true
+				} else {
+					p.seenSeq[seq] = struct{}{}
+					if seq > p.maxHeardSeq {
+						p.maxHeardSeq = seq
+						if p.maxHeardSeq > 1024 {
+							delete(p.seenSeq, p.maxHeardSeq-1025)
+						}
+					}
+					if !p.lastHeardAt.IsZero() {
+						gap := now.Sub(p.lastHeardAt)
+						if gap > g.pingInterval+50*time.Millisecond {
+							p.frozen += gap - g.pingInterval
+						}
+						pauseThresh := 150 * time.Millisecond
+						if g.pingInterval+50*time.Millisecond > pauseThresh {
+							pauseThresh = g.pingInterval + 50*time.Millisecond
+						}
+						if gap >= pauseThresh {
+							p.pauses++
+						}
+					}
+					p.lastHeardAt = now
+					p.heard++
+				}
 			}
-			reply := fmt.Sprintf("A %d %s %s", g.uid, fields[2], fields[3])
-			_, _ = udp.WriteToUDP([]byte(reply), from)
+			if !isDup {
+				reply := fmt.Sprintf("A %d %s %s", g.uid, fields[2], fields[3])
+				_, _ = udp.WriteToUDP([]byte(reply), from)
+			}
 		case "A":
 			seq, _ := strconv.ParseUint(fields[2], 10, 64)
 			if p != nil {
-				if _, ok := p.inflight[seq]; ok {
+				if sentTime, ok := p.inflight[seq]; ok {
 					delete(p.inflight, seq)
 					if !p.up {
 						p.up = true
@@ -278,8 +368,9 @@ func (g *FakeGame) udpReadLoop(ctx context.Context, udp *net.UDPConn) {
 						}
 					}
 					p.acked++
-					rtt := time.Duration(time.Now().UnixNano() - sentAt)
+					rtt := now.Sub(sentTime)
 					p.rttSum += rtt
+					p.rtts = append(p.rtts, rtt)
 					if rtt > p.rttMax {
 						p.rttMax = rtt
 					}

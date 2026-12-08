@@ -179,3 +179,27 @@ TEST(RpcProtocolTests, EscapesBracesAndNonAsciiForJJsonPeer)
   const auto parsed = nlohmann::json::parse(wire);
   EXPECT_EQ(parsed["params"][1][0], textWithBraces);
 }
+
+TEST(RpcProtocolTests, HandlesNotificationsAndInvalidIceMsgPayloads)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+  RpcCallbacks cb;
+  bool iceCalled = false;
+  cb.onIceMsg = [&](std::int64_t, const nlohmann::json&) { iceCalled = true; };
+
+  // Notification without "id" must not produce a response.
+  rpc.HandleLine(R"({"jsonrpc":"2.0","method":"status"})", cb);
+  EXPECT_TRUE(rpc.DrainOutgoing().empty());
+
+  // Invalid JSON string inside iceMsg params[1] must return invalid params (-32602).
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":10,"method":"iceMsg","params":[2,"{bad-json"]})", cb);
+  // Wrong param types must return invalid params (-32602).
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":11,"method":"connectToPeer","params":[123,456,true]})", cb);
+
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 2u);
+  EXPECT_EQ(nlohmann::json::parse(out[0])["error"]["code"], -32602);
+  EXPECT_EQ(nlohmann::json::parse(out[1])["error"]["code"], -32602);
+  EXPECT_FALSE(iceCalled);
+}

@@ -58,10 +58,12 @@ jobs:
 
       - name: Stage Windows release asset
         if: matrix.os == 'windows-2022'
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter.exe"
+          Copy-Item "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-$env:RELEASE_TAG-windows-x64.exe"
 
       - name: Stage Linux release asset
         if: matrix.os == 'ubuntu-latest'
@@ -69,7 +71,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           mkdir -p dist
-          tar -czf "dist/juice-ice-adapter-${RELEASE_TAG}-linux-x64.tar.gz" -C "$(dirname "${{ matrix.adapter_exe }}")" "$(basename "${{ matrix.adapter_exe }}")"
+          cp "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-${RELEASE_TAG}-linux-x64"
 
       - name: Upload staged asset
         uses: actions/upload-artifact@v4

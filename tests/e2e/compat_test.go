@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -214,9 +215,9 @@ func runCompatPair(t *testing.T, scenario string, kindA, kindB adapterKind, forc
 		iceServers = turnSrv.IceServerConfigs()
 	}
 
-	var pA, pB *playerHarness
-	forwardIce := func(target **playerHarness, fromID int64, payload json.RawMessage) {
-		dst := *target
+	var ptrA, ptrB atomic.Pointer[playerHarness]
+	forwardIce := func(target *atomic.Pointer[playerHarness], fromID int64, payload json.RawMessage) {
+		dst := target.Load()
 		if dst == nil {
 			return
 		}
@@ -225,12 +226,14 @@ func runCompatPair(t *testing.T, scenario string, kindA, kindB adapterKind, forc
 		dst.mu.Unlock()
 	}
 
-	pA = startPlayerAdapter(t, ctx, kindA, 1, "Alpha", forceRelay, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pB, 1, payload)
+	pA := startPlayerAdapter(t, ctx, kindA, 1, "Alpha", forceRelay, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrB, 1, payload)
 	})
-	pB = startPlayerAdapter(t, ctx, kindB, 2, "Bravo", forceRelay, func(_ int64, payload json.RawMessage) {
-		forwardIce(&pA, 2, payload)
+	ptrA.Store(pA)
+	pB := startPlayerAdapter(t, ctx, kindB, 2, "Bravo", forceRelay, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrA, 2, payload)
 	})
+	ptrB.Store(pB)
 
 	for _, p := range []*playerHarness{pA, pB} {
 		if _, err := p.rpc.Call("setLobbyInitMode", "normal"); err != nil {

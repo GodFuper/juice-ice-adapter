@@ -83,7 +83,7 @@ target_link_libraries(native_ice_core
 )
 
 if(WIN32)
-  target_link_libraries(native_ice_core PUBLIC ws2_32)
+  target_link_libraries(native_ice_core PUBLIC ws2_32 winmm)
   target_compile_definitions(native_ice_core PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
 

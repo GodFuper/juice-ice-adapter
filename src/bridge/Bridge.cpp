@@ -7,6 +7,10 @@
 #include <cstring>
 #include <thread>
 
+#ifdef _WIN32
+#include <timeapi.h>
+#endif
+
 namespace native_ice::bridge
 {
   namespace
@@ -230,6 +234,20 @@ namespace native_ice::bridge
     if (!Listen()) {
       return 1;
     }
+
+#ifdef _WIN32
+    struct HighResTimerGuard
+    {
+      bool active = false;
+      HighResTimerGuard() : active(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+      ~HighResTimerGuard()
+      {
+        if (active) {
+          timeEndPeriod(1);
+        }
+      }
+    } timerGuard;
+#endif
 
     while (!mQuit) {
       std::vector<pollfd> fds;

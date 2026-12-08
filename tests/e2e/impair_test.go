@@ -36,8 +36,9 @@ func setupImpairedPair(t *testing.T, timeout time.Duration) *impairHarness {
 		done:   make(chan struct{}),
 	}
 
-	forwardIce := func(target **playerHarness, fromID int64, fromA bool, payload json.RawMessage) {
-		dst := *target
+	var ptrA, ptrB atomic.Pointer[playerHarness]
+	forwardIce := func(target *atomic.Pointer[playerHarness], fromID int64, fromA bool, payload json.RawMessage) {
+		dst := target.Load()
 		if dst == nil {
 			return
 		}
@@ -49,12 +50,14 @@ func setupImpairedPair(t *testing.T, timeout time.Duration) *impairHarness {
 
 	h.pA = startPlayerAdapter(t, ctx, kindJuice, 1, "Alpha", false, func(_ int64, payload json.RawMessage) {
 		h.iceACt.Add(1)
-		forwardIce(&h.pB, 1, true, payload)
+		forwardIce(&ptrB, 1, true, payload)
 	})
+	ptrA.Store(h.pA)
 	h.pB = startPlayerAdapter(t, ctx, kindJuice, 2, "Bravo", false, func(_ int64, payload json.RawMessage) {
 		h.iceBCt.Add(1)
-		forwardIce(&h.pA, 2, false, payload)
+		forwardIce(&ptrA, 2, false, payload)
 	})
+	ptrB.Store(h.pB)
 
 	for _, p := range []*playerHarness{h.pA, h.pB} {
 		if _, err := p.rpc.Call("setLobbyInitMode", "normal"); err != nil {
@@ -145,9 +148,18 @@ func TestImpairLossAndJitter(t *testing.T) {
 func TestImpairPartition2s(t *testing.T) {
 	h := setupImpairedPair(t, 45*time.Second)
 
+	iceBefore := h.iceACt.Load()
+	dropBefore := h.proxy.Stats().PktsDropped
 	h.proxy.SetConfig(ImpairConfig{Blocked: true})
 	time.Sleep(2 * time.Second)
 	h.proxy.SetConfig(ImpairConfig{Blocked: false})
+	dropAfter := h.proxy.Stats().PktsDropped
+	if dropAfter <= dropBefore {
+		t.Fatalf("expected ImpairProxy to drop packets during 2s partition (before=%d, after=%d)", dropBefore, dropAfter)
+	}
+	if h.iceACt.Load() != iceBefore {
+		t.Fatalf("expected no ICE restart during 2s partition (before=%d, after=%d)", iceBefore, h.iceACt.Load())
+	}
 
 	midA := h.pA.game.Metrics(h.pB.uid).Acked
 	midB := h.pB.game.Metrics(h.pA.uid).Acked
@@ -192,7 +204,7 @@ func TestImpairPartition12sRestartsIce(t *testing.T) {
 }
 
 func TestDuplicateMsReducesLoss(t *testing.T) {
-	runCase := func(dupMs string) (uint64, uint64, uint64, uint64) {
+	runCase := func(dupMs string) (PeerMetrics, PeerMetrics, ImpairStats) {
 		if dupMs != "" {
 			t.Setenv("JUICE_E2E_DUPLICATE_MS", dupMs)
 		} else {
@@ -204,24 +216,136 @@ func TestDuplicateMsReducesLoss(t *testing.T) {
 			Jitter:  10 * time.Millisecond,
 			Loss:    0.10,
 		})
+		h.pA.game.ResetMetrics()
+		h.pB.game.ResetMetrics()
 		bA := h.pA.game.Metrics(h.pB.uid)
 		bB := h.pB.game.Metrics(h.pA.uid)
+		sBefore := h.proxy.Stats()
 		time.Sleep(8 * time.Second)
 		aA := h.pA.game.Metrics(h.pB.uid)
 		aB := h.pB.game.Metrics(h.pA.uid)
-		return aA.Acked - bA.Acked, aA.Lost - bA.Lost, aB.Acked - bB.Acked, aB.Lost - bB.Lost
+		sAfter := h.proxy.Stats()
+
+		deltaA := PeerMetrics{
+			Sent:   aA.Sent - bA.Sent,
+			Acked:  aA.Acked - bA.Acked,
+			Lost:   aA.Lost - bA.Lost,
+			Heard:  aA.Heard - bA.Heard,
+			P50Rtt: aA.P50Rtt,
+			P95Rtt: aA.P95Rtt,
+			P99Rtt: aA.P99Rtt,
+			Frozen: aA.Frozen - bA.Frozen,
+			Pauses: aA.Pauses - bA.Pauses,
+		}
+		deltaB := PeerMetrics{
+			Sent:   aB.Sent - bB.Sent,
+			Acked:  aB.Acked - bB.Acked,
+			Lost:   aB.Lost - bB.Lost,
+			Heard:  aB.Heard - bB.Heard,
+			P50Rtt: aB.P50Rtt,
+			P95Rtt: aB.P95Rtt,
+			P99Rtt: aB.P99Rtt,
+			Frozen: aB.Frozen - bB.Frozen,
+			Pauses: aB.Pauses - bB.Pauses,
+		}
+		stats := ImpairStats{
+			PktsIn:      sAfter.PktsIn - sBefore.PktsIn,
+			PktsOut:     sAfter.PktsOut - sBefore.PktsOut,
+			PktsDropped: sAfter.PktsDropped - sBefore.PktsDropped,
+			BytesIn:     sAfter.BytesIn - sBefore.BytesIn,
+			BytesOut:    sAfter.BytesOut - sBefore.BytesOut,
+		}
+		return deltaA, deltaB, stats
 	}
 
-	ackOffA, lostOffA, ackOffB, lostOffB := runCase("-1")
-	ackOnA, lostOnA, ackOnB, lostOnB := runCase("20")
+	offA, offB, offStats := runCase("-1")
+	onA, onB, onStats := runCase("20")
 
-	t.Logf("10%% loss WITHOUT --duplicate-ms: A->B(acked=%d,lost=%d) B->A(acked=%d,lost=%d)",
-		ackOffA, lostOffA, ackOffB, lostOffB)
-	t.Logf("10%% loss WITH --duplicate-ms 20: A->B(acked=%d,lost=%d) B->A(acked=%d,lost=%d)",
-		ackOnA, lostOnA, ackOnB, lostOnB)
+	rec := NewMetricsRecorder("DuplicateMsReducesLoss")
+	defer rec.Close()
+	recordCase := func(label string, a, b PeerMetrics, st ImpairStats) {
+		rec.Record("summary", 0, label, map[string]any{
+			"acked":        a.Acked + b.Acked,
+			"lost":         a.Lost + b.Lost,
+			"heard":        a.Heard + b.Heard,
+			"p50_ms":       float64(a.P50Rtt.Microseconds()) / 1000.0,
+			"p95_ms":       float64(a.P95Rtt.Microseconds()) / 1000.0,
+			"p99_ms":       float64(a.P99Rtt.Microseconds()) / 1000.0,
+			"frozen_ms":    float64((a.Frozen + b.Frozen).Microseconds()) / 1000.0,
+			"pauses":       a.Pauses + b.Pauses,
+			"proxy_in":     st.PktsIn,
+			"proxy_out":    st.PktsOut,
+			"proxy_drop":   st.PktsDropped,
+			"proxy_bytes":  st.BytesIn,
+		}, float64(a.Lost+b.Lost))
+	}
+	recordCase("dup=off", offA, offB, offStats)
+	recordCase("dup=20", onA, onB, onStats)
 
-	if lostOnA+lostOnB >= lostOffA+lostOffB {
+	t.Logf("10%% loss WITHOUT --duplicate-ms: A->B(acked=%d,lost=%d,heard=%d,p95=%v,frozen=%v,pauses=%d) B->A(acked=%d,lost=%d,heard=%d) proxy(in=%d,out=%d,drop=%d)",
+		offA.Acked, offA.Lost, offA.Heard, offA.P95Rtt, offA.Frozen, offA.Pauses,
+		offB.Acked, offB.Lost, offB.Heard, offStats.PktsIn, offStats.PktsOut, offStats.PktsDropped)
+	t.Logf("10%% loss WITH --duplicate-ms 20: A->B(acked=%d,lost=%d,heard=%d,p95=%v,frozen=%v,pauses=%d) B->A(acked=%d,lost=%d,heard=%d) proxy(in=%d,out=%d,drop=%d)",
+		onA.Acked, onA.Lost, onA.Heard, onA.P95Rtt, onA.Frozen, onA.Pauses,
+		onB.Acked, onB.Lost, onB.Heard, onStats.PktsIn, onStats.PktsOut, onStats.PktsDropped)
+
+	if onA.Lost+onB.Lost >= offA.Lost+offB.Lost {
 		t.Fatalf("expected --duplicate-ms 20 to strictly reduce lost pings (off=%d, on=%d)",
-			lostOffA+lostOffB, lostOnA+lostOnB)
+			offA.Lost+offB.Lost, onA.Lost+onB.Lost)
+	}
+	if onA.Heard > onB.Sent+2 {
+		t.Fatalf("expected FakeGame Heard deduplication (heard=%d > sent=%d)", onA.Heard, onB.Sent)
+	}
+	if onStats.PktsIn <= offStats.PktsIn {
+		t.Fatalf("expected ImpairProxy PktsIn to reflect duplicated traffic (off=%d, on=%d)",
+			offStats.PktsIn, onStats.PktsIn)
+	}
+}
+
+func TestImpairBurstAndTelemetry(t *testing.T) {
+	h := setupImpairedPair(t, 45*time.Second)
+	h.proxy.SetSeed(123)
+	h.proxy.SetConfig(ImpairConfig{
+		Latency:       35 * time.Millisecond,
+		Jitter:        10 * time.Millisecond,
+		Loss:          0.08,
+		BurstMeanLen:  2.5,
+		BandwidthKbps: 256,
+	})
+	h.pA.game.ResetMetrics()
+	h.pB.game.ResetMetrics()
+
+	bA := h.pA.game.Metrics(h.pB.uid)
+	time.Sleep(5 * time.Second)
+	aA := h.pA.game.Metrics(h.pB.uid)
+	st := h.proxy.Stats()
+
+	t.Logf("Burst+256kbps 5s: sent=%d acked=%d lost=%d p50=%v p95=%v p99=%v max=%v frozen=%v pauses=%d proxy(in=%d,out=%d,drop=%d)",
+		aA.Sent-bA.Sent, aA.Acked-bA.Acked, aA.Lost-bA.Lost,
+		aA.P50Rtt, aA.P95Rtt, aA.P99Rtt, aA.MaxRtt,
+		aA.Frozen-bA.Frozen, aA.Pauses-bA.Pauses,
+		st.PktsIn, st.PktsOut, st.PktsDropped)
+
+	rec := NewMetricsRecorder("ImpairBurstAndTelemetry")
+	defer rec.Close()
+	rec.Record("summary", 0, "burst+256kbps", map[string]any{
+		"acked":       aA.Acked - bA.Acked,
+		"lost":        aA.Lost - bA.Lost,
+		"p50_ms":      float64(aA.P50Rtt.Microseconds()) / 1000.0,
+		"p95_ms":      float64(aA.P95Rtt.Microseconds()) / 1000.0,
+		"p99_ms":      float64(aA.P99Rtt.Microseconds()) / 1000.0,
+		"frozen_ms":   float64((aA.Frozen - bA.Frozen).Microseconds()) / 1000.0,
+		"pauses":      aA.Pauses - bA.Pauses,
+		"proxy_in":    st.PktsIn,
+		"proxy_out":   st.PktsOut,
+		"proxy_drop":  st.PktsDropped,
+		"proxy_bytes": st.BytesIn,
+	}, float64(aA.Lost-bA.Lost))
+
+	if aA.P50Rtt == 0 || aA.P95Rtt < aA.P50Rtt || aA.P99Rtt < aA.P95Rtt || aA.MaxRtt < aA.P99Rtt {
+		t.Fatalf("invalid RTT percentiles: p50=%v p95=%v p99=%v max=%v", aA.P50Rtt, aA.P95Rtt, aA.P99Rtt, aA.MaxRtt)
+	}
+	if st.PktsIn == 0 || st.PktsOut == 0 || st.PktsDropped == 0 {
+		t.Fatalf("expected non-zero ImpairProxy stats under burst loss, got %+v", st)
 	}
 }

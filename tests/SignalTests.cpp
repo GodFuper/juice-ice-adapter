@@ -122,3 +122,21 @@ TEST(SignalTests, ParsesBracketedIpv6IceServerWithPort)
   EXPECT_EQ(servers[2].stunHost, "::1");
   EXPECT_EQ(servers[2].stunPort, 3478);
 }
+
+TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)
+{
+  EXPECT_FALSE(ParseCandidatesJson("{not-json").has_value());
+  EXPECT_FALSE(ParseCandidatesJson(R"({"srcId":1,"destId":2})").has_value());
+  EXPECT_FALSE(ParseLocalSdp(1, 2, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", false).has_value());
+
+  const std::string badCandSdp =
+    "a=ice-ufrag:u1\r\n"
+    "a=ice-pwd:p1\r\n"
+    "a=candidate:malformed\r\n";
+  const auto parsed = ParseLocalSdp(1, 2, badCandSdp, false);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->candidates.empty());
+
+  EXPECT_TRUE(ParseIceServersJson(nlohmann::json::object()).empty());
+  EXPECT_TRUE(ParseIceServersJson(nlohmann::json::parse(R"([{"urls":["invalid://host"]}])")).empty());
+}

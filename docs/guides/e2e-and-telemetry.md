@@ -27,7 +27,8 @@ go test -v -run "TestCli|TestEarlyIdle|TestAutoInit|TestImpair" ./...
 - `TestEarlyIdleBeforeAccept`: races `GameState Idle` against adapter startup across 10 rounds.
 - `TestImpairLossAndJitter`: 50 ms ± 20 ms latency and 5 % packet loss over a user-space UDP proxy.
 - `TestImpairPartition2s` and `TestImpairPartition12sRestartsIce`: 2 s and 12 s UDP partitions verifying recovery and offerer ICE restart after echo timeout.
-- `TestDuplicateMsReducesLoss`: compares 10 % packet loss with `--duplicate-ms` disabled vs `--duplicate-ms 20` (`JUICE_E2E_DUPLICATE_MS=20`).
+- `TestDuplicateMsReducesLoss`: compares 10 % packet loss with `--duplicate-ms -1` (disabled, default) vs explicit `--duplicate-ms 20` (`JUICE_E2E_DUPLICATE_MS=20`), recording RTT percentiles, freeze/pause counts, and `ImpairProxy` counters.
+- `TestImpairBurstAndTelemetry`: tests Gilbert-Elliott burst loss (`BurstMeanLen=2.5`) and a `256` kbit/s uplink limit, verifying `FakeGame` RTT percentiles (`P50`/`P95`/`P99`) and `ImpairProxy.Stats()`.
 
 ## 3. Compatibility matrix with `faf-ice-adapter.jar`
 
@@ -92,7 +93,27 @@ When `JUICE_METRICS_DIR` is set, `MetricsRecorder` writes `<scenario>.jsonl` wit
 | `detail` | `object` | Event-specific payload (`GameState`, `status` snapshot, or `PeerMetrics`) |
 | `value` | `float64` | Numeric metric (`1`/`0` for `connected`, `Acked` count for `udp_metrics`) |
 
-Load any `.jsonl` file in Python for charting:
+Summarize all `*.jsonl` `summary` events into a Markdown table (and optionally an SVG chart) using the built-in Go CLI:
+
+```powershell
+cd tests/e2e
+go run ./cmd/report -dir "$PWD/results" -svg "$PWD/results/summary.svg"
+```
+
+Example output generated across all E2E scenarios (`Benchmark3Way`, `Compat*`, `DuplicateMsReducesLoss`, `ImpairBench3Way`, `ImpairBurstAndTelemetry`, and `RealGame*`):
+
+![E2E Summary Chart](e2e-summary.svg)
+
+To filter by adapter/scenario (for example, `java-ice-adapter` only):
+
+```powershell
+cd tests/e2e
+go run ./cmd/report -dir "$PWD/results" -filter jar -title "java-ice-adapter (faf-ice-adapter.jar) E2E Summary" -svg "$PWD/results/java-ice-adapter.svg"
+```
+
+![java-ice-adapter E2E Summary Chart](java-ice-adapter.svg)
+
+Or load any `.jsonl` file in Python for charting:
 
 ```python
 import json, pandas as pd
