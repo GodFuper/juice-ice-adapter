@@ -94,7 +94,7 @@ namespace native_ice::bridge
       OnIceData(data, size);
     };
 
-    mAgent = std::make_unique<netlink::IceAgent>(mOfferer, mForceRelay, mBindAddress, std::move(cb));
+    mAgent = std::make_unique<netlink::IceAgent>(mBindAddress, std::move(cb));
     return mAgent->Start(mServers);
   }
 
@@ -103,6 +103,7 @@ namespace native_ice::bridge
     mLastRestart = now;
     mLastEchoSent = now;
     mLastEchoReply = now;
+    mState = netlink::IceState::New;
     if (mConnected) {
       mConnected = false;
       if (mCallbacks.onConnectedChanged) {
@@ -213,7 +214,9 @@ namespace native_ice::bridge
           mCallbacks.onConnectedChanged(mConnected);
         }
       }
-      if (mOfferer && state == netlink::IceState::Failed) {
+      if (mOfferer && state == netlink::IceState::Failed &&
+          (now - mLastRestart >= std::chrono::seconds(2)))
+      {
         RestartAgent(now);
         return;
       }

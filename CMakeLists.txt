@@ -87,6 +87,12 @@ if(WIN32)
   target_compile_definitions(native_ice_core PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
 
+if(MSVC)
+  target_compile_options(native_ice_core PRIVATE /W4)
+else()
+  target_compile_options(native_ice_core PRIVATE -Wall -Wextra)
+endif()
+
 # ---------------------------------------------------------------------------
 # Executable: juice-ice-adapter
 # ---------------------------------------------------------------------------
@@ -101,6 +107,12 @@ target_link_libraries(juice-ice-adapter
 
 if(WIN32)
   target_compile_definitions(juice-ice-adapter PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+if(MSVC)
+  target_compile_options(juice-ice-adapter PRIVATE /W4)
+else()
+  target_compile_options(juice-ice-adapter PRIVATE -Wall -Wextra)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -121,6 +133,12 @@ target_link_libraries(native_ice_tests
 )
 if(WIN32)
   target_compile_definitions(native_ice_tests PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+if(MSVC)
+  target_compile_options(native_ice_tests PRIVATE /W4)
+else()
+  target_compile_options(native_ice_tests PRIVATE -Wall -Wextra)
 endif()
 
 include(GoogleTest)

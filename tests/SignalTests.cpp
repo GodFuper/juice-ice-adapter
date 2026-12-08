@@ -107,3 +107,18 @@ TEST(SignalTests, BuildRemoteSdpForceRelayFiltersNonRelayed)
   EXPECT_EQ(sdp.find("typ host"), std::string::npos);
   EXPECT_NE(sdp.find("typ relay"), std::string::npos);
 }
+
+TEST(SignalTests, ParsesBracketedIpv6IceServerWithPort)
+{
+  const auto j = nlohmann::json::parse(R"([
+    {"urls": ["stun:[::1]:3478", "turn:[2001:db8::1]:3479", "stun:[::1]"]}
+  ])");
+  const auto servers = ParseIceServersJson(j);
+  ASSERT_EQ(servers.size(), 3u);
+  EXPECT_EQ(servers[0].stunHost, "::1");
+  EXPECT_EQ(servers[0].stunPort, 3478);
+  EXPECT_EQ(servers[1].turnHost, "2001:db8::1");
+  EXPECT_EQ(servers[1].turnPort, 3479);
+  EXPECT_EQ(servers[2].stunHost, "::1");
+  EXPECT_EQ(servers[2].stunPort, 3478);
+}

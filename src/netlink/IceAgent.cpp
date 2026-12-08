@@ -64,14 +64,10 @@ namespace native_ice::netlink
   }
 
   IceAgent::IceAgent(
-    bool offerer,
-    bool forceRelay,
     std::string bindAddress,
     IceAgentCallbacks callbacks
   )
-    : mOfferer(offerer)
-    , mForceRelay(forceRelay)
-    , mBindAddress(std::move(bindAddress))
+    : mBindAddress(std::move(bindAddress))
     , mCallbacks(std::move(callbacks))
   {
   }

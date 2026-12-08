@@ -11,6 +11,19 @@ namespace native_ice::bridge
 {
   namespace
   {
+    std::uint16_t ParsePortArg(const char* v)
+    {
+      if (v == nullptr || *v == '\0') {
+        return 0;
+      }
+      char* end = nullptr;
+      const long parsed = std::strtol(v, &end, 10);
+      if (end == v || *end != '\0' || parsed <= 0 || parsed > 65535) {
+        return 0;
+      }
+      return static_cast<std::uint16_t>(parsed);
+    }
+
     std::uint16_t QueryBoundPort(SocketHandle s)
     {
       sockaddr_in addr{};
@@ -92,11 +105,11 @@ namespace native_ice::bridge
       } else if (arg == "--login") {
         if (const char* v = nextVal(i)) opt.login = v;
       } else if (arg == "--rpc-port") {
-        if (const char* v = nextVal(i)) opt.rpcPort = static_cast<std::uint16_t>(std::atoi(v));
+        if (const char* v = nextVal(i)) opt.rpcPort = ParsePortArg(v);
       } else if (arg == "--gpgnet-port") {
-        if (const char* v = nextVal(i)) opt.gpgnetPort = static_cast<std::uint16_t>(std::atoi(v));
+        if (const char* v = nextVal(i)) opt.gpgnetPort = ParsePortArg(v);
       } else if (arg == "--lobby-port") {
-        if (const char* v = nextVal(i)) opt.lobbyPort = static_cast<std::uint16_t>(std::atoi(v));
+        if (const char* v = nextVal(i)) opt.lobbyPort = ParsePortArg(v);
       } else if (arg == "--force-relay") {
         opt.forceRelay = true;
       } else if (arg == "--bind-address") {
@@ -562,6 +575,8 @@ namespace native_ice::bridge
       auto it = mPeers.find(remoteId);
       if (it != mPeers.end() && it->second) {
         it->second->OnRemoteIceMsg(*parsed);
+      } else {
+        mLog.Write("Ignoring early iceMsg for unknown peer " + std::to_string(remoteId));
       }
     };
     cb.onSendToGpgNet = [this](const std::string& header, const nlohmann::json& args) {

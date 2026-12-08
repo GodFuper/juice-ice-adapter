@@ -45,7 +45,7 @@ namespace native_ice::netlink
   class IceAgent
   {
   public:
-    IceAgent(bool offerer, bool forceRelay, std::string bindAddress, IceAgentCallbacks callbacks);
+    IceAgent(std::string bindAddress, IceAgentCallbacks callbacks);
     ~IceAgent();
 
     IceAgent(const IceAgent&) = delete;
@@ -67,8 +67,6 @@ namespace native_ice::netlink
     void DispatchRecv(const char* data, std::size_t size);
 
   private:
-    bool mOfferer = false;
-    bool mForceRelay = false;
     std::string mBindAddress;
     IceAgentCallbacks mCallbacks;
 

@@ -345,3 +345,17 @@ TEST(BridgeIntegrationTests, HandlesFragmentedTcpStatusAndQuit)
 
   CloseSocket(rpc);
 }
+
+TEST(BridgeIntegrationTests, ParseBridgeArgsValidatesPortRange)
+{
+  const char* argv[] = {
+    "juice-ice-adapter",
+    "--rpc-port", "99999",
+    "--gpgnet-port", "abc",
+    "--lobby-port", "20000"
+  };
+  const BridgeOptions opt = ParseBridgeArgs(7, const_cast<char**>(argv));
+  EXPECT_EQ(opt.rpcPort, 0);
+  EXPECT_EQ(opt.gpgnetPort, 0);
+  EXPECT_EQ(opt.lobbyPort, 20000);
+}

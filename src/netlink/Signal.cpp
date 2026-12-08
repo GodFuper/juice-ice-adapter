@@ -72,18 +72,32 @@ namespace native_ice::netlink
       std::string host = rest;
       std::uint16_t port = (scheme == "turns" || scheme == "stuns") ? 5349 : 3478;
 
-      const auto portColon = rest.rfind(':');
-      if (portColon != std::string::npos && rest.find(']') == std::string::npos) {
-        host = rest.substr(0, portColon);
-        const std::string portStr = rest.substr(portColon + 1);
-        if (!portStr.empty()) {
-          try {
-            const int parsedPort = std::stoi(portStr);
-            if (parsedPort > 0 && parsedPort <= 65535) {
-              port = static_cast<std::uint16_t>(parsedPort);
-            }
-          } catch (...) {
+      auto parsePortStr = [&](const std::string& portStr) {
+        if (portStr.empty()) {
+          return;
+        }
+        try {
+          const int parsedPort = std::stoi(portStr);
+          if (parsedPort > 0 && parsedPort <= 65535) {
+            port = static_cast<std::uint16_t>(parsedPort);
           }
+        } catch (...) {
+        }
+      };
+
+      if (!rest.empty() && rest.front() == '[') {
+        const auto closeBracket = rest.find(']');
+        if (closeBracket != std::string::npos) {
+          host = rest.substr(1, closeBracket - 1);
+          if (closeBracket + 1 < rest.size() && rest[closeBracket + 1] == ':') {
+            parsePortStr(rest.substr(closeBracket + 2));
+          }
+        }
+      } else {
+        const auto portColon = rest.rfind(':');
+        if (portColon != std::string::npos) {
+          host = rest.substr(0, portColon);
+          parsePortStr(rest.substr(portColon + 1));
         }
       }
 
