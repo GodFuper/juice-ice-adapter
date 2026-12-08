@@ -547,12 +547,18 @@ TEST(BridgeIntegrationTests, ConnectToPeerSkipsFailedPeerStart)
 
 TEST(BridgeIntegrationTests, ParseBridgeArgsParsesDuplicateMs)
 {
-  const char* argvValid[] = {"juice-ice-adapter", "--duplicate-ms", "20"};
-  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvValid)).duplicateMs, 20);
+  const char* argvDefault[] = {"juice-ice-adapter"};
+  EXPECT_EQ(ParseBridgeArgs(1, const_cast<char**>(argvDefault)).duplicateMs, 20);
+
+  const char* argvValid[] = {"juice-ice-adapter", "--duplicate-ms", "35"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvValid)).duplicateMs, 35);
 
   const char* argvClamped[] = {"juice-ice-adapter", "--duplicate-ms", "9999"};
   EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvClamped)).duplicateMs, 500);
 
   const char* argvNegative[] = {"juice-ice-adapter", "--duplicate-ms", "-5"};
   EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvNegative)).duplicateMs, -1);
+
+  const char* argvOff[] = {"juice-ice-adapter", "--duplicate-ms", "off"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvOff)).duplicateMs, -1);
 }

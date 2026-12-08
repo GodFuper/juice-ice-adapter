@@ -92,6 +92,7 @@ namespace native_ice::bridge
 
     netlink::IceState mState = netlink::IceState::New;
     bool mConnected = false;
+    bool mUsingRelay = false;
     int mDuplicateMs = -1;
     struct PendingDuplicate
     {

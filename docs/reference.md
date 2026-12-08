@@ -57,10 +57,10 @@ Enables **Force Relay** mode so only TURN `relay` **Candidates** are exchanged d
 ### --duplicate-ms
 
 ```text
---duplicate-ms <ms>
+--duplicate-ms <ms|off>
 ```
 
-Optional delay in milliseconds (`0`–`500`, default disabled) to send a second copy of each outgoing game UDP datagram over ICE to reduce lockstep stalls on lossy links. See [Peer Session](learn.md#peer-session).
+Delay in milliseconds (`0`–`500`, default `20`) to send a second copy of each outgoing game UDP datagram over direct ICE links to reduce lockstep stalls on lossy networks. Automatically disabled when the selected ICE pair uses a TURN `relay` candidate so relay servers are not loaded with duplicate traffic. Pass `-1` or `off` to disable explicitly. See [Peer Session](learn.md#peer-session).
 
 ### --bind-address
 

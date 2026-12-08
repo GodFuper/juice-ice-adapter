@@ -212,7 +212,7 @@ func TestDuplicateMsReducesLoss(t *testing.T) {
 		return aA.Acked - bA.Acked, aA.Lost - bA.Lost, aB.Acked - bB.Acked, aB.Lost - bB.Lost
 	}
 
-	ackOffA, lostOffA, ackOffB, lostOffB := runCase("")
+	ackOffA, lostOffA, ackOffB, lostOffB := runCase("-1")
 	ackOnA, lostOnA, ackOnB, lostOnB := runCase("20")
 
 	t.Logf("10%% loss WITHOUT --duplicate-ms: A->B(acked=%d,lost=%d) B->A(acked=%d,lost=%d)",

@@ -2,6 +2,7 @@
 
 #include <juice/juice.h>
 
+#include <cstring>
 #include <utility>
 
 namespace native_ice::netlink
@@ -197,6 +198,24 @@ namespace native_ice::netlink
       return {};
     }
     return std::string(buf);
+  }
+
+  bool IceAgent::IsUsingRelay() const
+  {
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent == nullptr) {
+      return false;
+    }
+    char local[512]{};
+    char remote[512]{};
+    if (juice_get_selected_candidates(agent, local, sizeof(local), remote, sizeof(remote)) != JUICE_ERR_SUCCESS) {
+      return false;
+    }
+    return std::strstr(local, "typ relay") != nullptr || std::strstr(remote, "typ relay") != nullptr;
   }
 
   bool IceAgent::Send(const std::uint8_t* data, std::size_t size)

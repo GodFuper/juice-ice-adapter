@@ -114,10 +114,18 @@ namespace native_ice::bridge
         opt.forceRelay = true;
       } else if (arg == "--duplicate-ms") {
         if (const char* v = nextVal(i)) {
-          char* end = nullptr;
-          const long parsed = std::strtol(v, &end, 10);
-          if (end != v && *end == '\0' && parsed >= 0) {
-            opt.duplicateMs = static_cast<int>(parsed > 500 ? 500 : parsed);
+          if (std::string(v) == "off") {
+            opt.duplicateMs = -1;
+          } else {
+            char* end = nullptr;
+            const long parsed = std::strtol(v, &end, 10);
+            if (end != v && *end == '\0') {
+              if (parsed < 0) {
+                opt.duplicateMs = -1;
+              } else {
+                opt.duplicateMs = static_cast<int>(parsed > 500 ? 500 : parsed);
+              }
+            }
           }
         }
       } else if (arg == "--bind-address") {

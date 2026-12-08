@@ -56,6 +56,7 @@ namespace native_ice::netlink
     void SetRemoteGatheringDone();
 
     std::string LocalDescription() const;
+    bool IsUsingRelay() const;
     bool Send(const std::uint8_t* data, std::size_t size);
     void Close();
 

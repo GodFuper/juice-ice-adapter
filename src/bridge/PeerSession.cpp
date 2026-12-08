@@ -214,7 +214,7 @@ namespace native_ice::bridge
       if (n > 0) {
         const std::size_t pktSize = static_cast<std::size_t>(n) + 1;
         agent->Send(buf, pktSize);
-        if (mDuplicateMs >= 0 && mConnected) {
+        if (mDuplicateMs >= 0 && mConnected && !mUsingRelay) {
           if (mDuplicateMs == 0) {
             agent->Send(buf, pktSize);
           } else if (mPendingDuplicates.size() < 256) {
@@ -250,6 +250,10 @@ namespace native_ice::bridge
         if (mConnected) {
           mLastEchoSent = now;
           mLastEchoReply = now;
+          const auto agent = GetAgent();
+          mUsingRelay = mForceRelay || (agent && agent->IsUsingRelay());
+        } else {
+          mUsingRelay = false;
         }
         if (mCallbacks.onConnectedChanged) {
           mCallbacks.onConnectedChanged(mConnected);
@@ -289,13 +293,13 @@ namespace native_ice::bridge
       }
     }
 
-    if (const auto agent = GetAgent(); mConnected && agent) {
+    if (const auto agent = GetAgent(); mConnected && !mUsingRelay && agent) {
       while (!mPendingDuplicates.empty() && mPendingDuplicates.front().sendAt <= now) {
         const auto& dup = mPendingDuplicates.front();
         agent->Send(dup.pkt.data(), dup.pkt.size());
         mPendingDuplicates.pop_front();
       }
-    } else if (!mConnected) {
+    } else if (!mConnected || mUsingRelay) {
       mPendingDuplicates.clear();
     }
   }
