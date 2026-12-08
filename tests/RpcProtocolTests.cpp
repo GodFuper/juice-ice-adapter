@@ -1,0 +1,157 @@
+#include <gtest/gtest.h>
+#include "bridge/RpcProtocol.h"
+
+#include <nlohmann/json.hpp>
+#include <string>
+#include <vector>
+
+using namespace native_ice::bridge;
+
+TEST(RpcProtocolTests, QueuesNotificationsUntilFirstClientConnects)
+{
+  RpcProtocol rpc;
+  rpc.NotifyConnectionStateChanged("Listening");
+  rpc.NotifyGpgNetMessageReceived("GameState", nlohmann::json::array({"Idle"}));
+
+  EXPECT_TRUE(rpc.DrainOutgoing().empty());
+
+  rpc.OnClientConnected();
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 2u);
+
+  const auto j0 = nlohmann::json::parse(out[0]);
+  EXPECT_EQ(j0["jsonrpc"], "2.0");
+  EXPECT_EQ(j0["method"], "onConnectionStateChanged");
+  EXPECT_EQ(j0["params"], nlohmann::json::array({"Listening"}));
+
+  const auto j1 = nlohmann::json::parse(out[1]);
+  EXPECT_EQ(j1["method"], "onGpgNetMessageReceived");
+  EXPECT_EQ(j1["params"][0], "GameState");
+  EXPECT_EQ(j1["params"][1], nlohmann::json::array({"Idle"}));
+
+  EXPECT_TRUE(rpc.DrainOutgoing().empty());
+}
+
+TEST(RpcProtocolTests, DispatchesAllMethodsAndFormatsResponses)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+
+  bool quitCalled = false;
+  std::string hostedMap;
+  std::string joinedLogin;
+  std::int64_t joinedId = 0;
+  std::string peerLogin;
+  std::int64_t peerId = 0;
+  bool peerOfferer = false;
+  std::int64_t disconnectedId = 0;
+  std::string lobbyMode;
+  nlohmann::json iceServers;
+  std::string gpgHeader;
+  nlohmann::json gpgArgs;
+
+  RpcCallbacks cb;
+  cb.onQuit = [&]() { quitCalled = true; };
+  cb.onHostGame = [&](const std::string& map) { hostedMap = map; };
+  cb.onJoinGame = [&](const std::string& login, std::int64_t id) {
+    joinedLogin = login;
+    joinedId = id;
+  };
+  cb.onConnectToPeer = [&](const std::string& login, std::int64_t id, bool offerer) {
+    peerLogin = login;
+    peerId = id;
+    peerOfferer = offerer;
+  };
+  cb.onDisconnectFromPeer = [&](std::int64_t id) { disconnectedId = id; };
+  cb.onSetLobbyInitMode = [&](const std::string& mode) { lobbyMode = mode; };
+  cb.onSetIceServers = [&](const nlohmann::json& servers) { iceServers = servers; };
+  cb.onSendToGpgNet = [&](const std::string& header, const nlohmann::json& args) {
+    gpgHeader = header;
+    gpgArgs = args;
+  };
+  cb.onStatus = [&]() {
+    return nlohmann::json{{"version", "juice-ice-adapter"}, {"relays", nlohmann::json::array()}};
+  };
+
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"hostGame","params":["scmp_009"]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"joinGame","params":["HostUser",42]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":3,"method":"connectToPeer","params":["PeerUser",99,true]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":4,"method":"disconnectFromPeer","params":[99]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":5,"method":"setLobbyInitMode","params":["auto"]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":6,"method":"setIceServers","params":[[{"urls":"stun:stun.example.com:3478"}]]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":7,"method":"sendToGpgNet","params":["Chat",["hi"]]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":8,"method":"status","params":[]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":9,"method":"quit","params":[]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":10,"method":"unknownMethod","params":[]})", cb);
+
+  EXPECT_EQ(hostedMap, "scmp_009");
+  EXPECT_EQ(joinedLogin, "HostUser");
+  EXPECT_EQ(joinedId, 42);
+  EXPECT_EQ(peerLogin, "PeerUser");
+  EXPECT_EQ(peerId, 99);
+  EXPECT_TRUE(peerOfferer);
+  EXPECT_EQ(disconnectedId, 99);
+  EXPECT_EQ(lobbyMode, "auto");
+  ASSERT_TRUE(iceServers.is_array());
+  EXPECT_EQ(gpgHeader, "Chat");
+  EXPECT_EQ(gpgArgs, nlohmann::json::array({"hi"}));
+  EXPECT_TRUE(quitCalled);
+
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 10u);
+
+  const auto statusResp = nlohmann::json::parse(out[7]);
+  EXPECT_EQ(statusResp["id"], 8);
+  EXPECT_EQ(statusResp["result"]["version"], "juice-ice-adapter");
+
+  const auto errResp = nlohmann::json::parse(out[9]);
+  EXPECT_EQ(errResp["id"], 10);
+  EXPECT_EQ(errResp["error"]["code"], -32601);
+}
+
+TEST(RpcProtocolTests, AcceptsIceMsgAsObjectOrJsonString)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+
+  std::vector<std::pair<std::int64_t, nlohmann::json>> received;
+  RpcCallbacks cb;
+  cb.onIceMsg = [&](std::int64_t remoteId, const nlohmann::json& payload) {
+    received.emplace_back(remoteId, payload);
+  };
+
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"iceMsg","params":[55,{"ufrag":"u1","password":"p1","candidates":[]}]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"iceMsg","params":[56,"{\"ufrag\":\"u2\",\"password\":\"p2\",\"candidates\":[]}"]})", cb);
+
+  ASSERT_EQ(received.size(), 2u);
+  EXPECT_EQ(received[0].first, 55);
+  EXPECT_EQ(received[0].second["ufrag"], "u1");
+  EXPECT_EQ(received[1].first, 56);
+  EXPECT_EQ(received[1].second["ufrag"], "u2");
+}
+
+TEST(RpcProtocolTests, RejectsMalformedRequestsAndHandlesReconnectQueue)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+
+  RpcCallbacks cb;
+  rpc.HandleLine("{not valid json", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":1})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"connectToPeer","params":["onlyOne"]})", cb);
+
+  const auto errs = rpc.DrainOutgoing();
+  ASSERT_EQ(errs.size(), 3u);
+  EXPECT_EQ(nlohmann::json::parse(errs[0])["error"]["code"], -32700);
+  EXPECT_EQ(nlohmann::json::parse(errs[1])["error"]["code"], -32600);
+  EXPECT_EQ(nlohmann::json::parse(errs[2])["error"]["code"], -32602);
+
+  rpc.OnClientDisconnected();
+  rpc.NotifyConnectionStateChanged("Disconnected");
+  EXPECT_TRUE(rpc.DrainOutgoing().empty());
+
+  rpc.OnClientConnected();
+  const auto reconnected = rpc.DrainOutgoing();
+  ASSERT_EQ(reconnected.size(), 1u);
+  EXPECT_EQ(nlohmann::json::parse(reconnected[0])["method"], "onConnectionStateChanged");
+}

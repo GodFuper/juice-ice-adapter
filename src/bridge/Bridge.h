@@ -1,0 +1,104 @@
+#pragma once
+
+#include "bridge/GpgNet.h"
+#include "bridge/PeerSession.h"
+#include "bridge/RpcProtocol.h"
+#include "bridge/Socket.h"
+#include "netlink/IceAgent.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace native_ice::bridge
+{
+  struct BridgeOptions
+  {
+    std::int64_t id = 0;
+    std::int64_t gameId = 0;
+    std::string login;
+    std::uint16_t rpcPort = 0;
+    std::uint16_t gpgnetPort = 0;
+    std::uint16_t lobbyPort = 0; // 0: pick free UDP port in 20000+ range
+    bool forceRelay = false;
+    std::string bindAddress;
+    std::string gameAddress = "127.0.0.1";
+    std::string logPath;
+  };
+
+  BridgeOptions ParseBridgeArgs(int argc, char** argv);
+
+  class Logger
+  {
+  public:
+    explicit Logger(const std::string& path);
+    ~Logger();
+
+    void Write(const std::string& line);
+
+  private:
+    std::mutex mMutex;
+    std::FILE* mFile = nullptr;
+  };
+
+  class Bridge
+  {
+  public:
+    Bridge(BridgeOptions options, Logger& log);
+    ~Bridge();
+
+    bool Listen();
+    int Run();
+    void PollOnce();
+    void RequestStop();
+
+    std::uint16_t RpcPort() const { return mActualRpcPort; }
+    std::uint16_t GpgnetPort() const { return mActualGpgnetPort; }
+
+  private:
+    void AcceptRpc();
+    void ReadRpc();
+    void AcceptGpg();
+    void ReadGpg();
+    void HandleGpgMessage(const GpgMessage& msg);
+    void SendGpgMessage(const GpgMessage& msg);
+    void QueueOrSendLobbyMessage(const GpgMessage& msg);
+    void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);
+
+    PeerSession* EnsurePeer(const std::string& login, std::int64_t remoteId, bool offerer);
+    RpcCallbacks BuildRpcCallbacks();
+
+    BridgeOptions mOptions;
+    Logger& mLog;
+
+    SocketHandle mRpcListen = kInvalidSocket;
+    SocketHandle mRpcClient = kInvalidSocket;
+    SocketHandle mGpgListen = kInvalidSocket;
+    SocketHandle mGpgClient = kInvalidSocket;
+
+    std::uint16_t mActualRpcPort = 0;
+    std::uint16_t mActualGpgnetPort = 0;
+    std::uint16_t mLobbyPort = 0;
+
+    std::string mRpcIn;
+    std::vector<std::uint8_t> mRpcOut;
+    GpgDecoder mGpgIn;
+    std::vector<std::uint8_t> mGpgOut;
+
+    RpcProtocol mRpc;
+    RpcCallbacks mRpcCallbacks;
+
+    std::int32_t mInitMode = 0; // 0 = normal, 1 = auto
+    std::string mGameState = "None";
+    bool mGameInLobby = false;
+    std::vector<GpgMessage> mPendingLobbyMessages;
+    std::vector<netlink::IceServerConfig> mIceServers;
+
+    std::map<std::int64_t, std::unique_ptr<PeerSession>> mPeers;
+    bool mQuit = false;
+  };
+} // namespace native_ice::bridge
