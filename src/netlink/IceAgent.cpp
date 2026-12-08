@@ -72,9 +72,11 @@ namespace native_ice::netlink
 
   bool IceAgent::Start(const std::vector<IceServerConfig>& servers)
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent != nullptr) {
-      return false;
+    {
+      std::lock_guard lock(mMutex);
+      if (mAgent != nullptr) {
+        return false;
+      }
     }
 
     juice_config_t config{};
@@ -116,14 +118,26 @@ namespace native_ice::netlink
     config.cb_recv = &OnJuiceRecv;
     config.user_ptr = this;
 
-    mAgent = juice_create(&config);
-    if (mAgent == nullptr) {
+    juice_agent* agent = juice_create(&config);
+    if (agent == nullptr) {
       return false;
     }
+    {
+      std::lock_guard lock(mMutex);
+      if (mAgent != nullptr) {
+        juice_destroy(agent);
+        return false;
+      }
+      mAgent = agent;
+    }
 
-    if (juice_gather_candidates(mAgent) != JUICE_ERR_SUCCESS) {
-      juice_agent* agent = mAgent;
-      mAgent = nullptr;
+    if (juice_gather_candidates(agent) != JUICE_ERR_SUCCESS) {
+      {
+        std::lock_guard lock(mMutex);
+        if (mAgent == agent) {
+          mAgent = nullptr;
+        }
+      }
       juice_destroy(agent);
       return false;
     }
