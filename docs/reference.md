@@ -515,7 +515,6 @@ namespace native_ice::netlink {
     ~IceAgent();
     bool Start(const std::vector<IceServerConfig>& servers);
     bool SetRemoteDescription(const std::string& sdp);
-    bool AddRemoteCandidate(const std::string& candidateSdp);
     void SetRemoteGatheringDone();
     std::string LocalDescription() const;
     bool Send(const std::uint8_t* data, std::size_t size);

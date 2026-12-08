@@ -67,6 +67,7 @@ namespace native_ice::bridge
     void AcceptGpg();
     void ReadGpg();
     void HandleGpgMessage(const GpgMessage& msg);
+    void ResetGpgClient(bool notifyDisconnected);
     void SendGpgMessage(const GpgMessage& msg);
     void QueueOrSendLobbyMessage(const GpgMessage& msg);
     void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);

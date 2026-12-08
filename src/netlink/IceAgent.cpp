@@ -158,19 +158,6 @@ namespace native_ice::netlink
     return juice_set_remote_description(agent, sdp.c_str()) == JUICE_ERR_SUCCESS;
   }
 
-  bool IceAgent::AddRemoteCandidate(const std::string& candidateSdp)
-  {
-    juice_agent* agent = nullptr;
-    {
-      std::lock_guard lock(mMutex);
-      agent = mAgent;
-    }
-    if (agent == nullptr) {
-      return false;
-    }
-    return juice_add_remote_candidate(agent, candidateSdp.c_str()) == JUICE_ERR_SUCCESS;
-  }
-
   void IceAgent::SetRemoteGatheringDone()
   {
     juice_agent* agent = nullptr;

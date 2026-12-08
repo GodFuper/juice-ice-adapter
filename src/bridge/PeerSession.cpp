@@ -61,6 +61,9 @@ namespace native_ice::bridge
 
   bool PeerSession::Start(const std::vector<netlink::IceServerConfig>& servers)
   {
+    if (mUdp == kInvalidSocket || mLocalUdpPort == 0) {
+      return false;
+    }
     mServers = servers;
     const auto now = std::chrono::steady_clock::now();
     mLastEchoSent = now;

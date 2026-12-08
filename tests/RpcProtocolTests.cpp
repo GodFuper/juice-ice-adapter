@@ -203,3 +203,17 @@ TEST(RpcProtocolTests, HandlesNotificationsAndInvalidIceMsgPayloads)
   EXPECT_EQ(nlohmann::json::parse(out[1])["error"]["code"], -32602);
   EXPECT_FALSE(iceCalled);
 }
+
+TEST(RpcProtocolTests, CapsPendingNotificationsWhileDisconnected)
+{
+  RpcProtocol rpc;
+  for (int i = 0; i < 4200; ++i) {
+    rpc.NotifyConnectionStateChanged(std::to_string(i));
+  }
+
+  rpc.OnClientConnected();
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 4096u);
+  EXPECT_EQ(nlohmann::json::parse(out.front())["params"][0], "104");
+  EXPECT_EQ(nlohmann::json::parse(out.back())["params"][0], "4199");
+}

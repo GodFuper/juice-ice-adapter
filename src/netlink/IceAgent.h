@@ -52,7 +52,6 @@ namespace native_ice::netlink
 
     bool Start(const std::vector<IceServerConfig>& servers);
     bool SetRemoteDescription(const std::string& sdp);
-    bool AddRemoteCandidate(const std::string& candidateSdp);
     void SetRemoteGatheringDone();
 
     std::string LocalDescription() const;

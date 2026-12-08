@@ -213,6 +213,10 @@ namespace native_ice::bridge
     if (mClientConnected) {
       mOutgoing.push_back(std::move(line));
     } else {
+      constexpr std::size_t kMaxPendingNotifications = 4096;
+      if (mPendingNotifications.size() >= kMaxPendingNotifications) {
+        mPendingNotifications.pop_front();
+      }
       mPendingNotifications.push_back(std::move(line));
     }
   }

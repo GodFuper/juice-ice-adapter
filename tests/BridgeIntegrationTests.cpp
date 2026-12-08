@@ -592,3 +592,102 @@ TEST(BridgeIntegrationTests, BridgeRunStartsAndStopsCleanly)
   t.join();
   EXPECT_TRUE(bridge.IsStopped());
 }
+
+TEST(BridgeIntegrationTests, GpgReconnectResetsLobbyState)
+{
+  ASSERT_TRUE(SocketsInit());
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "ReconnectTest";
+  Bridge bridge(opts, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  SocketHandle gpg1 = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  ASSERT_NE(gpg1, kInvalidSocket);
+
+  for (int i = 0; i < 20; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  SendGpg(gpg1, GpgMessage{"GameState", {std::string{"Lobby"}}});
+  for (int i = 0; i < 20; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  // New GPGNet connection arrives before gpg1 closes; lobby state must reset.
+  SocketHandle gpg2 = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(gpg2, kInvalidSocket);
+  for (int i = 0; i < 20; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "hostGame"}, {"params", {"scmp_009"}}});
+  GpgDecoder dec2;
+  std::vector<GpgMessage> gpgMsgs;
+  for (int i = 0; i < 20; ++i) {
+    bridge.PollOnce();
+    DrainGpgMessages(gpg2, dec2, gpgMsgs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_TRUE(gpgMsgs.empty());
+
+  SendGpg(gpg2, GpgMessage{"GameState", {std::string{"Lobby"}}});
+  for (int i = 0; i < 30; ++i) {
+    bridge.PollOnce();
+    DrainGpgMessages(gpg2, dec2, gpgMsgs);
+    if (!gpgMsgs.empty()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  ASSERT_EQ(gpgMsgs.size(), 1u);
+  EXPECT_EQ(gpgMsgs[0].command, "HostGame");
+
+  CloseSocket(gpg1);
+  CloseSocket(gpg2);
+  CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, DisconnectsRpcClientExceedingInputLimit)
+{
+  ASSERT_TRUE(SocketsInit());
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "LimitTest";
+  Bridge bridge(opts, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  for (int i = 0; i < 10; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  const std::string chunk(65536, 'x');
+  for (int i = 0; i < 17; ++i) {
+    SendAllTcp(rpc, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size());
+    bridge.PollOnce();
+  }
+
+  bool sawEof = false;
+  char tmp[64];
+  for (int i = 0; i < 20; ++i) {
+    bridge.PollOnce();
+    const int n = recv(rpc, tmp, sizeof(tmp), 0);
+    if (n == 0 || (n < 0 && !WouldBlock())) {
+      sawEof = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_TRUE(sawEof);
+  CloseSocket(rpc);
+}

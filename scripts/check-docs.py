@@ -282,7 +282,7 @@ def check_cpp_examples() -> list[str]:
                 f"target_link_libraries(ex_{idx} PRIVATE "
                 f"{(build_lib_dir / 'Release' / 'native_ice_core.lib').as_posix()} "
                 f"{(build_lib_dir / '_deps' / 'libjuice-build' / 'Release' / 'juice-static.lib').as_posix()} "
-                "ws2_32 bcrypt iphlpapi)"
+                "ws2_32 winmm bcrypt iphlpapi)"
             )
 
         (tmp_path / "CMakeLists.txt").write_text("\n".join(cmake_lines) + "\n", encoding="utf-8")

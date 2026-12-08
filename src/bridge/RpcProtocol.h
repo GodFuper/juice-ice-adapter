@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <vector>
@@ -48,7 +49,7 @@ namespace native_ice::bridge
     void QueueError(const nlohmann::json& id, int code, const std::string& message);
 
     bool mClientConnected = false;
-    std::vector<std::string> mPendingNotifications;
+    std::deque<std::string> mPendingNotifications;
     std::vector<std::string> mOutgoing;
   };
 } // namespace native_ice::bridge

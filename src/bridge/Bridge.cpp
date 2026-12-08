@@ -348,6 +348,14 @@ namespace native_ice::bridge
     while (true) {
       const int n = recv(mRpcClient, buf, sizeof(buf), 0);
       if (n > 0) {
+        if (mRpcIn.size() + static_cast<std::size_t>(n) > 1024 * 1024) {
+          CloseSocket(mRpcClient);
+          mRpc.OnClientDisconnected();
+          mRpcIn.clear();
+          mRpcOut.clear();
+          mLog.Write("RPC client exceeded input buffer limit, disconnected");
+          return;
+        }
         mRpcIn.append(buf, static_cast<std::size_t>(n));
         continue;
       }
@@ -386,6 +394,19 @@ namespace native_ice::bridge
     }
   }
 
+  void Bridge::ResetGpgClient(bool notifyDisconnected)
+  {
+    CloseSocket(mGpgClient);
+    mGpgIn = GpgDecoder{};
+    mGpgOut.clear();
+    mGameInLobby = false;
+    mGameState = "None";
+    mPendingLobbyMessages.clear();
+    if (notifyDisconnected) {
+      mRpc.NotifyConnectionStateChanged("Disconnected");
+    }
+  }
+
   void Bridge::AcceptGpg()
   {
     if (mGpgListen == kInvalidSocket) {
@@ -396,9 +417,7 @@ namespace native_ice::bridge
       return;
     }
     SetNonBlocking(client);
-    CloseSocket(mGpgClient);
-    mGpgIn = GpgDecoder{};
-    mGpgOut.clear();
+    ResetGpgClient(false);
     mGpgClient = client;
     mRpc.NotifyConnectionStateChanged("Connected");
     mLog.Write("GPGNet game client connected");
@@ -424,13 +443,7 @@ namespace native_ice::bridge
       if (WouldBlock()) {
         break;
       }
-      CloseSocket(mGpgClient);
-      mGpgIn = GpgDecoder{};
-      mGpgOut.clear();
-      mGameInLobby = false;
-      mGameState = "None";
-      mPendingLobbyMessages.clear();
-      mRpc.NotifyConnectionStateChanged("Disconnected");
+      ResetGpgClient(true);
       return;
     }
 
@@ -441,13 +454,7 @@ namespace native_ice::bridge
     }
 
     if (invalid || closed) {
-      CloseSocket(mGpgClient);
-      mGpgIn = GpgDecoder{};
-      mGpgOut.clear();
-      mGameInLobby = false;
-      mGameState = "None";
-      mPendingLobbyMessages.clear();
-      mRpc.NotifyConnectionStateChanged("Disconnected");
+      ResetGpgClient(true);
       mLog.Write(invalid ? "GPGNet game client sent invalid frame, disconnected" : "GPGNet game client disconnected");
     }
   }
@@ -523,12 +530,7 @@ namespace native_ice::bridge
           mRpcIn.clear();
           mLog.Write("RPC client send failed, disconnected");
         } else if (sock == mGpgClient) {
-          CloseSocket(mGpgClient);
-          mGpgIn = GpgDecoder{};
-          mGameInLobby = false;
-          mGameState = "None";
-          mPendingLobbyMessages.clear();
-          mRpc.NotifyConnectionStateChanged("Disconnected");
+          ResetGpgClient(true);
           mLog.Write("GPGNet client send failed, disconnected");
         } else {
           CloseSocket(sock);
@@ -590,27 +592,22 @@ namespace native_ice::bridge
       msg.args = {map};
       QueueOrSendLobbyMessage(msg);
     };
-    cb.onJoinGame = [this](const std::string& login, std::int64_t id) {
-      PeerSession* peer = EnsurePeer(login, id, false);
-      if (peer == nullptr) {
-        return;
-      }
-      const std::string addr = mOptions.gameAddress + ":" + std::to_string(peer->LocalUdpPort());
-      GpgMessage msg;
-      msg.command = "JoinGame";
-      msg.args = {addr, login, static_cast<std::int32_t>(id)};
-      QueueOrSendLobbyMessage(msg);
-    };
-    cb.onConnectToPeer = [this](const std::string& login, std::int64_t id, bool offerer) {
+    auto connectPeer = [this](const char* command, const std::string& login, std::int64_t id, bool offerer) {
       PeerSession* peer = EnsurePeer(login, id, offerer);
       if (peer == nullptr) {
         return;
       }
       const std::string addr = mOptions.gameAddress + ":" + std::to_string(peer->LocalUdpPort());
       GpgMessage msg;
-      msg.command = "ConnectToPeer";
+      msg.command = command;
       msg.args = {addr, login, static_cast<std::int32_t>(id)};
       QueueOrSendLobbyMessage(msg);
+    };
+    cb.onJoinGame = [connectPeer](const std::string& login, std::int64_t id) {
+      connectPeer("JoinGame", login, id, false);
+    };
+    cb.onConnectToPeer = [connectPeer](const std::string& login, std::int64_t id, bool offerer) {
+      connectPeer("ConnectToPeer", login, id, offerer);
     };
     cb.onDisconnectFromPeer = [this](std::int64_t id) {
       GpgMessage msg;
