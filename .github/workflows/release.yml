@@ -63,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-$env:RELEASE_TAG-windows-x64.exe"
+          Copy-Item "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-$env:RELEASE_TAG-windows.exe"
 
       - name: Stage Linux release asset
         if: matrix.os == 'ubuntu-latest'
@@ -71,7 +71,7 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
           mkdir -p dist
-          cp "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-${RELEASE_TAG}-linux-x64"
+          cp "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter-${RELEASE_TAG}-linux"
 
       - name: Upload staged asset
         uses: actions/upload-artifact@v4
