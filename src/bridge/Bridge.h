@@ -6,6 +6,7 @@
 #include "bridge/Socket.h"
 #include "netlink/IceAgent.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -100,6 +101,6 @@ namespace native_ice::bridge
     std::vector<netlink::IceServerConfig> mIceServers;
 
     std::map<std::int64_t, std::unique_ptr<PeerSession>> mPeers;
-    bool mQuit = false;
+    std::atomic<bool> mQuit{false};
   };
 } // namespace native_ice::bridge

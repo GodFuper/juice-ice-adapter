@@ -5,7 +5,7 @@ README.md#learn
 README.md#quick-starts
 README.md#reference
 quickstart-cli.md
-quickstart-cli.md#1-build-the-binary
+quickstart-cli.md#1-get-the-binary
 quickstart-cli.md#2-start-the-bridge
 quickstart-cli.md#3-query-status-over-json-rpc
 quickstart-cli.md#complete-workflow
