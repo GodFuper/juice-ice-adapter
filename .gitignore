@@ -4,6 +4,7 @@ out/
 .idea/
 *.user
 *.suo
+*.iml
 *.log
 .env
 .superpowers/

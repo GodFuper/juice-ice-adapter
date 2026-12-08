@@ -11,6 +11,51 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ctest --test-dir build/windows-x64-release -C Release --output-on-failure
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+function Test-DocUrls {
+    if (-not (Test-Path "docs/urls.txt")) { return }
+    $pageAnchors = @{}
+    $missing = @()
+    foreach ($entry in (Get-Content "docs/urls.txt")) {
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $parts = $entry -split "#", 2
+        $relPath = $parts[0]
+        $fullPath = Join-Path "docs" $relPath
+        if (-not (Test-Path $fullPath)) {
+            $missing += $entry
+            continue
+        }
+        if ($parts.Count -eq 2) {
+            if (-not $pageAnchors.ContainsKey($relPath)) {
+                $anchors = [System.Collections.Generic.HashSet[string]]::new()
+                $counts = @{}
+                $inCode = $false
+                foreach ($line in (Get-Content $fullPath -Encoding UTF8)) {
+                    if ($line.Trim().StartsWith('```')) { $inCode = -not $inCode; continue }
+                    if ($inCode) { continue }
+                    if ($line -match '^#{1,6}\s+(.+?)\s*$') {
+                        $s = $Matches[1].Trim().ToLowerInvariant()
+                        $s = [regex]::Replace($s, '[^\w\s-]', '') -replace ' ', '-'
+                        $n = if ($counts.ContainsKey($s)) { $counts[$s] } else { 0 }
+                        $counts[$s] = $n + 1
+                        $slug = if ($n -gt 0) { "$s-$n" } else { $s }
+                        [void]$anchors.Add($slug)
+                    }
+                }
+                $pageAnchors[$relPath] = $anchors
+            }
+            if (-not $pageAnchors[$relPath].Contains($parts[1])) {
+                $missing += $entry
+            }
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Error ("docs/urls.txt has stale URLs (update docs/urls.txt or restore headings): " + ($missing -join ", "))
+        exit 1
+    }
+}
+
+Test-DocUrls
+
 if (-not $SkipE2E) {
     $goCmd = Get-Command go -ErrorAction SilentlyContinue
     if ($null -eq $goCmd) {
