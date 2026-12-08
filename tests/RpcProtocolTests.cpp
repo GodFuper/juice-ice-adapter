@@ -155,3 +155,27 @@ TEST(RpcProtocolTests, RejectsMalformedRequestsAndHandlesReconnectQueue)
   ASSERT_EQ(reconnected.size(), 1u);
   EXPECT_EQ(nlohmann::json::parse(reconnected[0])["method"], "onConnectionStateChanged");
 }
+
+TEST(RpcProtocolTests, EscapesBracesAndNonAsciiForJJsonPeer)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+
+  // Cyrillic login and braces inside Chat message
+  const std::string textWithBraces = "hi {world} \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82";
+  rpc.NotifyGpgNetMessageReceived("Chat", nlohmann::json::array({textWithBraces}));
+
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 1u);
+  const std::string& wire = out[0];
+
+  // JJsonPeer requires ASCII-only bytes and no literal '{' or '}' inside string values
+  for (const unsigned char c : wire) {
+    EXPECT_LT(c, 0x80u);
+  }
+  EXPECT_EQ(wire.find("{world}"), std::string::npos);
+  EXPECT_NE(wire.find("\\u007bworld\\u007d"), std::string::npos);
+
+  const auto parsed = nlohmann::json::parse(wire);
+  EXPECT_EQ(parsed["params"][1][0], textWithBraces);
+}

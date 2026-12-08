@@ -73,3 +73,26 @@ TEST(SmokeTests, IceStateNamesMatchJavaAdapter)
   EXPECT_STREQ(IceStateName(IceState::Failed), "Failed");
   EXPECT_STREQ(IceStateName(IceState::Disconnected), "Disconnected");
 }
+
+TEST(SmokeTests, GpgNetRejectsUnknownArgumentTag)
+{
+  using namespace native_ice::bridge;
+  // Command "Hi" (len 2), argCount = 1 (uint32_le), unknown tag = 99
+  const std::uint8_t badTagFrame[] = {
+    0x02, 0x00, 0x00, 0x00, 'H', 'i',
+    0x01, 0x00, 0x00, 0x00, 99, 0x00, 0x00, 0x00, 0x00
+  };
+  GpgDecoder decoder;
+  decoder.Feed(badTagFrame, sizeof(badTagFrame));
+  GpgMessage out;
+  bool invalid = false;
+  EXPECT_FALSE(decoder.Pop(out, &invalid));
+  EXPECT_TRUE(invalid);
+
+  const auto validBytes = EncodeGpgMessage(GpgMessage{"GameState", {std::string{"Idle"}}});
+  decoder.Feed(validBytes.data(), validBytes.size());
+  invalid = false;
+  ASSERT_TRUE(decoder.Pop(out, &invalid));
+  EXPECT_FALSE(invalid);
+  EXPECT_EQ(out.command, "GameState");
+}

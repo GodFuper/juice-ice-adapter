@@ -1,0 +1,99 @@
+# E2E tests and telemetry
+
+Run the Go end-to-end suite in `tests/e2e` against the compiled `juice-ice-adapter` binary, `faf-ice-adapter.jar`, and Forged Alliance, and collect JSONL telemetry for charting.
+
+## 1. Local configuration (`.env`)
+
+Copy `.env.example` to `.env` at the repository root and set your local paths (`.env` is gitignored and auto-loaded by `tests/e2e`):
+
+```ini
+FAF_ICE_ADAPTER_JAR=<path-to-faf-ice-adapter.jar>
+FAF_JAVA_EXE=<path-to-java>
+FAF_CLIENT_LIB_DIR=<path-to-faf-client-lib-dir>
+FAF_GAME_EXE=<path-to-game-exe>
+FAF_REALGAME_HOLD=30s
+```
+
+## 2. Process and network-impairment tests
+
+Build `juice-ice-adapter` first, then run the Go suite:
+
+```powershell
+cd tests/e2e
+$env:JUICE_METRICS_DIR = "$PWD/results"
+go test -v -run "TestCli|TestEarlyIdle|TestAutoInit|TestImpair" ./...
+```
+
+- `TestEarlyIdleBeforeAccept`: races `GameState Idle` against adapter startup across 10 rounds.
+- `TestImpairLossAndJitter`: 50 ms ± 20 ms latency and 5 % packet loss over a user-space UDP proxy.
+- `TestImpairPartition2s` and `TestImpairPartition12sRestartsIce`: 2 s and 12 s UDP partitions verifying recovery and offerer ICE restart after echo timeout.
+- `TestDuplicateMsReducesLoss`: compares 10 % packet loss with `--duplicate-ms` disabled vs `--duplicate-ms 20` (`JUICE_E2E_DUPLICATE_MS=20`).
+
+## 3. Compatibility matrix with `faf-ice-adapter.jar`
+
+With `.env` configured (or the `FAF_*` variables exported), run all four pairings (`juice` ↔ `juice` and `jar` ↔ `juice`, direct and `--force-relay` through the embedded `pion/turn` server):
+
+```powershell
+cd tests/e2e
+$env:JUICE_METRICS_DIR = "$PWD/results"
+go test -v -run TestCompat ./...
+```
+
+## 4. Real-game match (`jar` vs `juice`)
+
+```powershell
+cd tests/e2e
+$env:JUICE_METRICS_DIR = "$PWD/results"
+go test -v -run TestRealGameJarVsJuice ./...
+```
+
+Player 1 runs behind `faf-ice-adapter.jar` and Player 2 runs behind `juice-ice-adapter` on `SCMP_009` in `autolobby` mode. Set `FAF_GAME_EXE_B=<path-to-second-game-exe>` to test mixed engine builds.
+
+To verify `--duplicate-ms 20` on a real match under 5 % simulated packet loss:
+
+```powershell
+cd tests/e2e
+go test -v -run TestRealGameJuiceDuplicateMsUnderLoss ./...
+```
+
+## 5. Three-way adapter benchmark (`juice` vs `faf-netbridge` vs `jar`)
+
+To benchmark startup latency, working-set RSS, link setup time, and loopback RTT across `juice-ice-adapter`, `faf-netbridge`, and `faf-ice-adapter.jar`:
+
+```powershell
+cd tests/e2e
+$env:JUICE_BENCH = "1"
+$env:FAF_NETBRIDGE_EXE = "<path-to-faf-netbridge>"
+$env:JUICE_METRICS_DIR = "$PWD/results"
+go test -v -run TestBenchmarkAdapters ./...
+```
+
+Results are written to `results/Benchmark3Way.jsonl`.
+
+## 6. External adapter and game quirks
+
+- `faf-ice-adapter.jar` requires `--game-id` alongside `--id` and `--login`, expects `iceMsg` `params[1]` as a JSON string (not a JSON object), and needs up to ~15 s for JVM + RPC startup.
+- `ice4j` skips loopback `127.0.0.1` when `ALLOWED_ADDRESSES=127.0.0.1` is set and cannot send TURN `ALLOCATE-REQUEST` from a LAN-bound socket to `127.0.0.1`, so the embedded TURN server binds a non-loopback IPv4 when available.
+- Retail 32-bit `ForgedAlliance.exe` may fail D3D9 device creation in background/non-interactive sessions; 64-bit `main_x64.exe` (D3D12) runs cleanly in occluded windows, and `autolobby` requires `/players 2 /team ... /faction ... /startspot ... /color ...` plus a relative `/prefs` name.
+
+## 7. JSONL telemetry schema
+
+When `JUICE_METRICS_DIR` is set, `MetricsRecorder` writes `<scenario>.jsonl` with one JSON object per line:
+
+| Field | Type | Description |
+|---|---|---|
+| `t_ms` | `int64` | Milliseconds elapsed since scenario start |
+| `scenario` | `string` | Scenario name (e.g. `CompatJarJuiceDirect`, `RealGameJarVsJuice`) |
+| `kind` | `string` | Event type: `gpgnet`, `ice_state`, `connected`, `status`, `udp_metrics`, `summary` |
+| `uid` | `int64` | Local player ID (`0` for run-wide `summary`) |
+| `adapter` | `string` | `juice` or `jar` |
+| `detail` | `object` | Event-specific payload (`GameState`, `status` snapshot, or `PeerMetrics`) |
+| `value` | `float64` | Numeric metric (`1`/`0` for `connected`, `Acked` count for `udp_metrics`) |
+
+Load any `.jsonl` file in Python for charting:
+
+```python
+import json, pandas as pd
+rows = [json.loads(line) for line in open("tests/e2e/results/RealGameJarVsJuice.jsonl")]
+df = pd.DataFrame(rows)
+```

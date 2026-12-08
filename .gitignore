@@ -5,4 +5,6 @@ out/
 *.user
 *.suo
 *.log
+.env
 .superpowers/
+tests/e2e/results/

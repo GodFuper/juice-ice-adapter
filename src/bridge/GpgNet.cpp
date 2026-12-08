@@ -55,17 +55,26 @@ namespace native_ice::bridge
       mReadPos = 0;
       return false;
     }
-    if (end - pos < cmdLen + 1) {
+    if (end - pos < cmdLen + 4) {
       return false;
     }
     std::string cmd(reinterpret_cast<const char*>(mBuf.data() + pos), cmdLen);
     pos += cmdLen;
 
-    const std::uint8_t argCount = mBuf[pos++];
+    const std::uint32_t argCount = ReadU32(mBuf.data() + pos);
+    pos += 4;
+    if (argCount > 4096) {
+      if (invalid != nullptr) {
+        *invalid = true;
+      }
+      mBuf.clear();
+      mReadPos = 0;
+      return false;
+    }
     std::vector<GpgArg> args;
     args.reserve(argCount);
 
-    for (std::uint8_t i = 0; i < argCount; ++i) {
+    for (std::uint32_t i = 0; i < argCount; ++i) {
       if (end - pos < 1) {
         return false;
       }
@@ -77,7 +86,7 @@ namespace native_ice::bridge
         const std::int32_t val = static_cast<std::int32_t>(ReadU32(mBuf.data() + pos));
         pos += 4;
         args.emplace_back(val);
-      } else {
+      } else if (tag == 1 || tag == 2) {
         if (end - pos < 4) {
           return false;
         }
@@ -97,6 +106,13 @@ namespace native_ice::bridge
         std::string str(reinterpret_cast<const char*>(mBuf.data() + pos), strLen);
         pos += strLen;
         args.emplace_back(std::move(str));
+      } else {
+        if (invalid != nullptr) {
+          *invalid = true;
+        }
+        mBuf.clear();
+        mReadPos = 0;
+        return false;
       }
     }
 
@@ -115,7 +131,7 @@ namespace native_ice::bridge
     std::vector<std::uint8_t> out;
     AppendU32(out, static_cast<std::uint32_t>(msg.command.size()));
     out.insert(out.end(), msg.command.begin(), msg.command.end());
-    out.push_back(static_cast<std::uint8_t>(msg.args.size()));
+    AppendU32(out, static_cast<std::uint32_t>(msg.args.size()));
 
     for (const auto& arg : msg.args) {
       if (const auto* i = std::get_if<std::int32_t>(&arg)) {

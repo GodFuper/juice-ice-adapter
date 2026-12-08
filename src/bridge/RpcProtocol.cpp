@@ -4,6 +4,46 @@
 
 namespace native_ice::bridge
 {
+  namespace
+  {
+    // JJsonPeer in downlords-faf-client counts '{'/' }' outside string context and
+    // decodes each byte as a Latin-1 char, so escape non-ASCII and braces in strings.
+    std::string SerializeForJJsonPeer(const nlohmann::json& j)
+    {
+      const std::string raw = j.dump(-1, ' ', true);
+      std::string out;
+      out.reserve(raw.size() + 1);
+      bool inString = false;
+      bool escaped = false;
+      for (const char ch : raw) {
+        if (escaped) {
+          out.push_back(ch);
+          escaped = false;
+          continue;
+        }
+        if (ch == '\\' && inString) {
+          out.push_back(ch);
+          escaped = true;
+          continue;
+        }
+        if (ch == '"') {
+          inString = !inString;
+          out.push_back(ch);
+          continue;
+        }
+        if (inString && ch == '{') {
+          out.append("\\u007b");
+        } else if (inString && ch == '}') {
+          out.append("\\u007d");
+        } else {
+          out.push_back(ch);
+        }
+      }
+      out.push_back('\n');
+      return out;
+    }
+  } // namespace
+
   void RpcProtocol::OnClientConnected()
   {
     mClientConnected = true;
@@ -29,7 +69,7 @@ namespace native_ice::bridge
       {"id", id},
       {"result", result}
     };
-    mOutgoing.push_back(resp.dump() + "\n");
+    mOutgoing.push_back(SerializeForJJsonPeer(resp));
   }
 
   void RpcProtocol::QueueError(const nlohmann::json& id, int code, const std::string& message)
@@ -42,7 +82,7 @@ namespace native_ice::bridge
       {"id", id},
       {"error", {{"code", code}, {"message", message}}}
     };
-    mOutgoing.push_back(resp.dump() + "\n");
+    mOutgoing.push_back(SerializeForJJsonPeer(resp));
   }
 
   void RpcProtocol::HandleLine(const std::string& line, const RpcCallbacks& cb)
@@ -169,7 +209,7 @@ namespace native_ice::bridge
       {"method", method},
       {"params", params}
     };
-    std::string line = msg.dump() + "\n";
+    std::string line = SerializeForJJsonPeer(msg);
     if (mClientConnected) {
       mOutgoing.push_back(std::move(line));
     } else {

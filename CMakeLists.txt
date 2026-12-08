@@ -142,4 +142,7 @@ else()
 endif()
 
 include(GoogleTest)
-gtest_discover_tests(native_ice_tests)
+gtest_discover_tests(native_ice_tests
+  PROPERTIES
+    TIMEOUT 15
+)

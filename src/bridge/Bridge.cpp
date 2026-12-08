@@ -112,6 +112,14 @@ namespace native_ice::bridge
         if (const char* v = nextVal(i)) opt.lobbyPort = ParsePortArg(v);
       } else if (arg == "--force-relay") {
         opt.forceRelay = true;
+      } else if (arg == "--duplicate-ms") {
+        if (const char* v = nextVal(i)) {
+          char* end = nullptr;
+          const long parsed = std::strtol(v, &end, 10);
+          if (end != v && *end == '\0' && parsed >= 0) {
+            opt.duplicateMs = static_cast<int>(parsed > 500 ? 500 : parsed);
+          }
+        }
       } else if (arg == "--bind-address") {
         if (const char* v = nextVal(i)) opt.bindAddress = v;
       } else if (arg == "--game-address") {
@@ -172,6 +180,10 @@ namespace native_ice::bridge
 
   bool Bridge::Listen()
   {
+    if (mRpcListen != kInvalidSocket && mGpgListen != kInvalidSocket) {
+      return true;
+    }
+
     mRpcListen = ListenTcpLoopback(mOptions.rpcPort);
     if (mRpcListen == kInvalidSocket) {
       mLog.Write("Failed to listen on RPC port");
@@ -181,6 +193,8 @@ namespace native_ice::bridge
 
     mGpgListen = ListenTcpLoopback(mOptions.gpgnetPort);
     if (mGpgListen == kInvalidSocket) {
+      CloseSocket(mRpcListen);
+      mActualRpcPort = 0;
       mLog.Write("Failed to listen on GPGNet port");
       return false;
     }
@@ -389,6 +403,7 @@ namespace native_ice::bridge
       mGpgOut.clear();
       mGameInLobby = false;
       mGameState = "None";
+      mPendingLobbyMessages.clear();
       mRpc.NotifyConnectionStateChanged("Disconnected");
       return;
     }
@@ -405,6 +420,7 @@ namespace native_ice::bridge
       mGpgOut.clear();
       mGameInLobby = false;
       mGameState = "None";
+      mPendingLobbyMessages.clear();
       mRpc.NotifyConnectionStateChanged("Disconnected");
       mLog.Write(invalid ? "GPGNet game client sent invalid frame, disconnected" : "GPGNet game client disconnected");
     }
@@ -485,6 +501,7 @@ namespace native_ice::bridge
           mGpgIn = GpgDecoder{};
           mGameInLobby = false;
           mGameState = "None";
+          mPendingLobbyMessages.clear();
           mRpc.NotifyConnectionStateChanged("Disconnected");
           mLog.Write("GPGNet client send failed, disconnected");
         } else {
@@ -522,10 +539,13 @@ namespace native_ice::bridge
       mOptions.bindAddress,
       mOptions.gameAddress,
       mLobbyPort,
-      std::move(cb)
+      std::move(cb),
+      mOptions.duplicateMs
     );
     if (!peer->Start(mIceServers)) {
       mLog.Write("Failed to start ICE agent for peer " + std::to_string(remoteId));
+      peer->Close();
+      return nullptr;
     }
     PeerSession* raw = peer.get();
     mPeers[remoteId] = std::move(peer);
@@ -546,6 +566,9 @@ namespace native_ice::bridge
     };
     cb.onJoinGame = [this](const std::string& login, std::int64_t id) {
       PeerSession* peer = EnsurePeer(login, id, false);
+      if (peer == nullptr) {
+        return;
+      }
       const std::string addr = mOptions.gameAddress + ":" + std::to_string(peer->LocalUdpPort());
       GpgMessage msg;
       msg.command = "JoinGame";
@@ -554,6 +577,9 @@ namespace native_ice::bridge
     };
     cb.onConnectToPeer = [this](const std::string& login, std::int64_t id, bool offerer) {
       PeerSession* peer = EnsurePeer(login, id, offerer);
+      if (peer == nullptr) {
+        return;
+      }
       const std::string addr = mOptions.gameAddress + ":" + std::to_string(peer->LocalUdpPort());
       GpgMessage msg;
       msg.command = "ConnectToPeer";

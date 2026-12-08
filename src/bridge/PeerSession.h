@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -38,7 +39,8 @@ namespace native_ice::bridge
       std::string bindAddress,
       std::string gameAddress,
       std::uint16_t gameLobbyPort,
-      PeerSessionCallbacks callbacks
+      PeerSessionCallbacks callbacks,
+      int duplicateMs = -1
     );
     ~PeerSession();
 
@@ -63,6 +65,7 @@ namespace native_ice::bridge
     bool CreateAndStartAgent();
     void RestartAgent(std::chrono::steady_clock::time_point now);
     void OnIceData(const std::uint8_t* data, std::size_t size);
+    std::shared_ptr<netlink::IceAgent> GetAgent() const;
 
     std::int64_t mLocalId = 0;
     std::int64_t mRemoteId = 0;
@@ -79,7 +82,8 @@ namespace native_ice::bridge
     sockaddr_in mGameDest{};
 
     std::vector<netlink::IceServerConfig> mServers;
-    std::unique_ptr<netlink::IceAgent> mAgent;
+    mutable std::mutex mAgentMutex;
+    std::shared_ptr<netlink::IceAgent> mAgent;
 
     std::mutex mEventMutex;
     std::vector<netlink::IceState> mPendingStates;
@@ -88,6 +92,13 @@ namespace native_ice::bridge
 
     netlink::IceState mState = netlink::IceState::New;
     bool mConnected = false;
+    int mDuplicateMs = -1;
+    struct PendingDuplicate
+    {
+      std::chrono::steady_clock::time_point sendAt;
+      std::vector<std::uint8_t> pkt;
+    };
+    std::deque<PendingDuplicate> mPendingDuplicates;
     std::string mRemoteUfrag;
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};

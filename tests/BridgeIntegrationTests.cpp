@@ -385,3 +385,174 @@ TEST(BridgeIntegrationTests, ProcessesFinalQuitBeforeClientClose)
   }
   EXPECT_TRUE(bridge.IsStopped());
 }
+
+TEST(BridgeIntegrationTests, DisconnectFromPeerCleansUpAndGpgDisconnectClearsPendingLobby)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  Logger log("");
+  BridgeOptions opt;
+  opt.id = 10;
+  opt.login = "Host";
+  Bridge bridge(opt, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  SocketHandle gpg1 = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  ASSERT_NE(gpg1, kInvalidSocket);
+  bridge.PollOnce();
+
+  // Queue HostGame and ConnectToPeer while GPGNet is not yet in Lobby
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "hostGame"}, {"params", {"scmp_009"}}});
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "connectToPeer"}, {"params", {"Peer1", 20, true}}});
+  bridge.PollOnce();
+
+  // Disconnect GPGNet before Lobby -> queued messages must be cleared
+  CloseSocket(gpg1);
+  for (int i = 0; i < 5; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  // Reconnect GPGNet and enter Lobby -> stale HostGame/ConnectToPeer must NOT arrive
+  SocketHandle gpg2 = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(gpg2, kInvalidSocket);
+  bridge.PollOnce();
+  SendGpg(gpg2, GpgMessage{"GameState", {std::string{"Idle"}}});
+  SendGpg(gpg2, GpgMessage{"GameState", {std::string{"Lobby"}}});
+
+  GpgDecoder dec;
+  std::vector<GpgMessage> msgs;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+  while (std::chrono::steady_clock::now() < deadline) {
+    bridge.PollOnce();
+    DrainGpgMessages(gpg2, dec, msgs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(msgs.size(), 1u);
+  EXPECT_EQ(msgs[0].command, "CreateLobby");
+
+  // disconnectFromPeer removes peer from status
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "disconnectFromPeer"}, {"params", {20}}});
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "status"}, {"params", nlohmann::json::array()}});
+
+  std::string rpcBuf;
+  std::vector<nlohmann::json> rpcResps;
+  const auto rpcDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < rpcDeadline) {
+    bridge.PollOnce();
+    DrainRpcLines(rpc, rpcBuf, rpcResps);
+    const bool hasStatus = std::any_of(rpcResps.begin(), rpcResps.end(), [](const nlohmann::json& j) {
+      return j.contains("id") && j["id"] == 4;
+    });
+    if (hasStatus) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto statusIt = std::find_if(rpcResps.begin(), rpcResps.end(), [](const nlohmann::json& j) {
+    return j.contains("id") && j["id"] == 4;
+  });
+  ASSERT_NE(statusIt, rpcResps.end());
+  EXPECT_TRUE((*statusIt)["result"]["relays"].empty());
+
+  CloseSocket(gpg2);
+  CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, ListenFailsCleanlyWhenPortAlreadyBound)
+{
+  ASSERT_TRUE(SocketsInit());
+  SocketHandle occupied = ListenTcpLoopback(0);
+  ASSERT_NE(occupied, kInvalidSocket);
+
+  sockaddr_in addr{};
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(getsockname(occupied, reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  const std::uint16_t busyPort = ntohs(addr.sin_port);
+
+  Logger log("");
+  BridgeOptions opt;
+  opt.id = 1;
+  opt.login = "BusyPort";
+  opt.rpcPort = 0;
+  opt.gpgnetPort = busyPort;
+
+  Bridge bridge(opt, log);
+  EXPECT_FALSE(bridge.Listen());
+  EXPECT_EQ(bridge.RpcPort(), 0);
+  EXPECT_EQ(bridge.GpgnetPort(), 0);
+
+  CloseSocket(occupied);
+}
+
+TEST(BridgeIntegrationTests, ParseBridgeArgsIgnoresUnknownFlags)
+{
+  const char* argv[] = {
+    "juice-ice-adapter",
+    "-XX:+UseZGC",
+    "--access-token", "secret-token",
+    "--icebreaker-base-url", "https://api.example.com/ice",
+    "--rpc-port", "5001",
+    "--gpgnet-port", "5002",
+    "--force-relay"
+  };
+  const BridgeOptions opt = ParseBridgeArgs(11, const_cast<char**>(argv));
+  EXPECT_EQ(opt.rpcPort, 5001);
+  EXPECT_EQ(opt.gpgnetPort, 5002);
+  EXPECT_TRUE(opt.forceRelay);
+}
+
+TEST(BridgeIntegrationTests, ConnectToPeerSkipsFailedPeerStart)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  Logger log("");
+  BridgeOptions opt;
+  opt.id = 1;
+  opt.login = "BadBindHost";
+  // Unowned TEST-NET-3 address forces libjuice bind failure in IceAgent::Start().
+  opt.bindAddress = "203.0.113.99";
+
+  Bridge bridge(opt, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  bridge.PollOnce();
+
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "connectToPeer"}, {"params", {"Peer", 2, true}}});
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "status"}, {"params", nlohmann::json::array()}});
+
+  std::string rpcBuf;
+  std::vector<nlohmann::json> resps;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    bridge.PollOnce();
+    DrainRpcLines(rpc, rpcBuf, resps);
+    const bool hasStatus = std::any_of(resps.begin(), resps.end(), [](const nlohmann::json& j) {
+      return j.contains("id") && j["id"] == 2;
+    });
+    if (hasStatus) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  auto statusIt = std::find_if(resps.begin(), resps.end(), [](const nlohmann::json& j) {
+    return j.contains("id") && j["id"] == 2;
+  });
+  ASSERT_NE(statusIt, resps.end());
+  EXPECT_TRUE((*statusIt)["result"]["relays"].empty());
+
+  CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, ParseBridgeArgsParsesDuplicateMs)
+{
+  const char* argvValid[] = {"juice-ice-adapter", "--duplicate-ms", "20"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvValid)).duplicateMs, 20);
+
+  const char* argvClamped[] = {"juice-ice-adapter", "--duplicate-ms", "9999"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvClamped)).duplicateMs, 500);
+
+  const char* argvNegative[] = {"juice-ice-adapter", "--duplicate-ms", "-5"};
+  EXPECT_EQ(ParseBridgeArgs(3, const_cast<char**>(argvNegative)).duplicateMs, -1);
+}

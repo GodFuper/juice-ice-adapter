@@ -1,0 +1,619 @@
+# Reference
+
+Hand-written reference for all public CLI flags, JSON-RPC 2.0 methods and notifications, and C++20 exports in `native_ice_core`.
+
+## CLI flags
+
+Parsed by [`ParseBridgeArgs`](#parsebridgeargs) into [`BridgeOptions`](#bridgeoptions). Unknown flags are ignored for compatibility with FAF client launchers. See [Bridge](learn.md#bridge).
+
+### --id
+
+```text
+--id <player_id>
+```
+
+Sets the local numeric player ID (`std::int64_t`, default `0`). Used in [Bridge](learn.md#bridge) and [Signalling](learn.md#signalling).
+
+### --login
+
+```text
+--login <login>
+```
+
+Sets the local player login name (`std::string`, default `""`). Sent in `CreateLobby` over [GPGNet](learn.md#gpgnet).
+
+### --rpc-port
+
+```text
+--rpc-port <port>
+```
+
+Sets the TCP port for the [JSON-RPC](learn.md#json-rpc) server (`1..65535`; `0` binds an ephemeral port).
+
+### --gpgnet-port
+
+```text
+--gpgnet-port <port>
+```
+
+Sets the TCP port for the [GPGNet](learn.md#gpgnet) server (`1..65535`; `0` binds an ephemeral port).
+
+### --lobby-port
+
+```text
+--lobby-port <port>
+```
+
+Sets the local UDP **Lobby Port** (`1..65535`; `0` selects a free port in `20000..20999`). Used by [Peer Session](learn.md#peer-session).
+
+### --force-relay
+
+```text
+--force-relay
+```
+
+Enables **Force Relay** mode so only TURN `relay` **Candidates** are exchanged during [Signalling](learn.md#signalling).
+
+### --duplicate-ms
+
+```text
+--duplicate-ms <ms>
+```
+
+Optional delay in milliseconds (`0`–`500`, default disabled) to send a second copy of each outgoing game UDP datagram over ICE to reduce lockstep stalls on lossy links. See [Peer Session](learn.md#peer-session).
+
+### --bind-address
+
+```text
+--bind-address <ip>
+```
+
+Optional local IP address passed to [`IceAgent`](#iceagent) for ICE socket binding. See [Peer Session](learn.md#peer-session).
+
+### --game-address
+
+```text
+--game-address <ip>
+```
+
+IPv4 address where Forged Alliance listens for UDP traffic (default `127.0.0.1`). See [Peer Session](learn.md#peer-session).
+
+### --log-file
+
+```text
+--log-file <path>
+```
+
+Optional file path for [`Logger`](#logger) output in addition to `stderr`. See [Bridge](learn.md#bridge).
+
+### --game-id
+
+```text
+--game-id <id>
+```
+
+Accepted and consumed for CLI compatibility with `java-ice-adapter`; not stored in [`BridgeOptions`](#bridgeoptions). See [Bridge](learn.md#bridge).
+
+## JSON-RPC methods
+
+Handled by [`RpcProtocol::HandleLine`](#rpcprotocol) over [JSON-RPC](learn.md#json-rpc). Requests return `{"jsonrpc":"2.0","id":<id>,"result":...}` or `"error"`.
+
+### quit
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"quit","params":[]}
+```
+
+Requests the [Bridge](learn.md#bridge) to stop its event loop. Returns `null`.
+
+### hostGame
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"hostGame","params":["<map>"]}
+```
+
+Instructs Forged Alliance to host `map` via [GPGNet](learn.md#gpgnet) `HostGame`. Returns `-32602` if `params[0]` is not a string.
+
+### joinGame
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"joinGame","params":["<login>", 1002]}
+```
+
+Creates or reuses a [Peer Session](learn.md#peer-session) as answerer (`offerer = false`) and sends `JoinGame` over [GPGNet](learn.md#gpgnet). Returns `-32602` on invalid parameters.
+
+### connectToPeer
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"connectToPeer","params":["<login>", 1002, true]}
+```
+
+Starts a [Peer Session](learn.md#peer-session) for `(login, id, offerer)` and queues `ConnectToPeer` over [GPGNet](learn.md#gpgnet) pointing at the session's local UDP loopback port.
+
+### disconnectFromPeer
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"disconnectFromPeer","params":[1002]}
+```
+
+Closes the [Peer Session](learn.md#peer-session) for `id` and sends `DisconnectFromPeer` over [GPGNet](learn.md#gpgnet).
+
+### setLobbyInitMode
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"setLobbyInitMode","params":["auto"]}
+```
+
+Sets the lobby init mode (`"auto"` -> `1`, otherwise `0`) sent in `CreateLobby` over [GPGNet](learn.md#gpgnet).
+
+### setIceServers
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"setIceServers","params":[[...]]}
+```
+
+Stores STUN/TURN server definitions parsed via [`ParseIceServersJson`](#parseiceserversjson) for subsequent [Signalling](learn.md#signalling).
+
+### iceMsg
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"iceMsg","params":[1002, {"srcId":1002,"destId":1001,"ufrag":"...","password":"...","candidates":[]}]}
+```
+
+Delivers a remote [`CandidatesMessage`](#candidatesmessage) (JSON object or JSON-encoded string) to the [Peer Session](learn.md#peer-session) for `params[0]`. See [Signalling](learn.md#signalling).
+
+### sendToGpgNet
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"sendToGpgNet","params":["<header>", [...]]}
+```
+
+Encodes and sends an arbitrary [GPGNet](learn.md#gpgnet) message (`header` and optional `args` array) to the connected game client.
+
+### status
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"status","params":[]}
+```
+
+Returns a JSON object describing the [Bridge](learn.md#bridge) state (`id`, `login`, `lobby_port`, `ice_servers_count`, `gpgnet`, and `relays`).
+
+## JSON-RPC notifications
+
+Emitted by [`RpcProtocol`](#rpcprotocol) over [JSON-RPC](learn.md#json-rpc) with no `id` field.
+
+### onConnectionStateChanged
+
+```json
+{"jsonrpc":"2.0","method":"onConnectionStateChanged","params":["Connected"]}
+```
+
+Emitted when the [GPGNet](learn.md#gpgnet) game client connects (`"Connected"`) or disconnects (`"Disconnected"`).
+
+### onGpgNetMessageReceived
+
+```json
+{"jsonrpc":"2.0","method":"onGpgNetMessageReceived","params":["GameState", ["Idle"]]}
+```
+
+Emitted when the [Bridge](learn.md#bridge) receives a [GPGNet](learn.md#gpgnet) frame from Forged Alliance.
+
+### onIceMsg
+
+```json
+{"jsonrpc":"2.0","method":"onIceMsg","params":[1001, 1002, {...}]}
+```
+
+Emitted when a [Peer Session](learn.md#peer-session) finishes gathering local ICE candidates during [Signalling](learn.md#signalling).
+
+### onIceConnectionStateChanged
+
+```json
+{"jsonrpc":"2.0","method":"onIceConnectionStateChanged","params":[1001, 1002, "CONNECTED"]}
+```
+
+Emitted when an [`IceAgent`](#iceagent) transitions between [`IceState`](#icestate) values. See [Peer Session](learn.md#peer-session).
+
+### onConnected
+
+```json
+{"jsonrpc":"2.0","method":"onConnected","params":[1001, 1002, true]}
+```
+
+Emitted when a [Peer Session](learn.md#peer-session) confirms bidirectional connectivity via [Echo Packets](learn.md#peer-session) or disconnects (`false`).
+
+## C++20 API (`native_ice_core`)
+
+### BridgeOptions
+
+```cpp
+namespace native_ice::bridge {
+  struct BridgeOptions {
+    std::int64_t id = 0;
+    std::string login;
+    std::uint16_t rpcPort = 0;
+    std::uint16_t gpgnetPort = 0;
+    std::uint16_t lobbyPort = 0;
+    bool forceRelay = false;
+    int duplicateMs = -1;
+    std::string bindAddress;
+    std::string gameAddress = "127.0.0.1";
+    std::string logPath;
+  };
+}
+```
+
+Configuration struct for [`Bridge`](#bridge). See [Bridge](learn.md#bridge).
+
+### ParseBridgeArgs
+
+```cpp
+namespace native_ice::bridge {
+  BridgeOptions ParseBridgeArgs(int argc, char** argv);
+}
+```
+
+Parses CLI flags into [`BridgeOptions`](#bridgeoptions). Unknown flags are skipped. See [Bridge](learn.md#bridge).
+
+### Logger
+
+```cpp
+namespace native_ice::bridge {
+  class Logger {
+  public:
+    explicit Logger(const std::string& path);
+    ~Logger();
+    void Write(const std::string& line);
+  };
+}
+```
+
+Thread-safe line logger writing to `stderr` and optionally appending to `path`. See [Bridge](learn.md#bridge).
+
+### Bridge
+
+```cpp
+namespace native_ice::bridge {
+  class Bridge {
+  public:
+    Bridge(BridgeOptions options, Logger& log);
+    ~Bridge();
+    bool Listen();
+    int Run();
+    void PollOnce();
+    void RequestStop();
+    bool IsStopped() const;
+    std::uint16_t RpcPort() const;
+    std::uint16_t GpgnetPort() const;
+  };
+}
+```
+
+Main coordinator owning TCP listeners and all [`PeerSession`](#peersession) instances. `Listen()` binds TCP ports and selects the **Lobby Port**; `Run()` loops `PollOnce()` until `RequestStop()`. See [Bridge](learn.md#bridge).
+
+### RpcCallbacks
+
+```cpp
+namespace native_ice::bridge {
+  struct RpcCallbacks {
+    std::function<void()> onQuit;
+    std::function<void(const std::string& map)> onHostGame;
+    std::function<void(const std::string& login, std::int64_t id)> onJoinGame;
+    std::function<void(const std::string& login, std::int64_t id, bool offerer)> onConnectToPeer;
+    std::function<void(std::int64_t id)> onDisconnectFromPeer;
+    std::function<void(const std::string& mode)> onSetLobbyInitMode;
+    std::function<void(const nlohmann::json& servers)> onSetIceServers;
+    std::function<void(std::int64_t remoteId, const nlohmann::json& msg)> onIceMsg;
+    std::function<void(const std::string& header, const nlohmann::json& args)> onSendToGpgNet;
+    std::function<nlohmann::json()> onStatus;
+  };
+}
+```
+
+Callback table invoked by [`RpcProtocol::HandleLine`](#rpcprotocol). See [JSON-RPC](learn.md#json-rpc).
+
+### RpcProtocol
+
+```cpp
+namespace native_ice::bridge {
+  class RpcProtocol {
+  public:
+    void OnClientConnected();
+    void OnClientDisconnected();
+    void HandleLine(const std::string& line, const RpcCallbacks& cb);
+    void Notify(const std::string& method, const nlohmann::json& params);
+    std::vector<std::string> DrainOutgoing();
+    void NotifyConnectionStateChanged(const std::string& state);
+    void NotifyGpgNetMessageReceived(const std::string& header, const nlohmann::json& args);
+    void NotifyIceMsg(std::int64_t localId, std::int64_t remoteId, const nlohmann::json& candidatesMsg);
+    void NotifyIceConnectionStateChanged(std::int64_t localId, std::int64_t remoteId, const std::string& state);
+    void NotifyConnected(std::int64_t localId, std::int64_t remoteId, bool connected);
+  };
+}
+```
+
+Stateless/queued JSON-RPC 2.0 line parser and notification formatter. Buffers notifications while disconnected and flushes them in `OnClientConnected()`. See [JSON-RPC](learn.md#json-rpc).
+
+### GpgArg
+
+```cpp
+namespace native_ice::bridge {
+  using GpgArg = std::variant<std::int32_t, std::string>;
+}
+```
+
+Tagged argument value inside a [`GpgMessage`](#gpgmessage). See [GPGNet](learn.md#gpgnet).
+
+### GpgMessage
+
+```cpp
+namespace native_ice::bridge {
+  struct GpgMessage {
+    std::string command;
+    std::vector<GpgArg> args;
+  };
+}
+```
+
+Decoded or outgoing [GPGNet](learn.md#gpgnet) frame payload.
+
+### GpgDecoder
+
+```cpp
+namespace native_ice::bridge {
+  class GpgDecoder {
+  public:
+    void Feed(const std::uint8_t* data, std::size_t size);
+    bool Pop(GpgMessage& out, bool* invalid = nullptr);
+  };
+}
+```
+
+Incremental binary [GPGNet](learn.md#gpgnet) decoder. Sets `*invalid = true` and clears internal storage if a frame exceeds length limits (`4096` for command, `65536` for strings).
+
+### EncodeGpgMessage
+
+```cpp
+namespace native_ice::bridge {
+  std::vector<std::uint8_t> EncodeGpgMessage(const GpgMessage& msg);
+}
+```
+
+Serializes a [`GpgMessage`](#gpgmessage) into little-endian [GPGNet](learn.md#gpgnet) wire bytes.
+
+### PeerSessionCallbacks
+
+```cpp
+namespace native_ice::bridge {
+  struct PeerSessionCallbacks {
+    std::function<void(const netlink::CandidatesMessage& msg)> onLocalCandidates;
+    std::function<void(netlink::IceState state)> onIceStateChanged;
+    std::function<void(bool connected)> onConnectedChanged;
+  };
+}
+```
+
+Event callbacks emitted by [`PeerSession`](#peersession). See [Peer Session](learn.md#peer-session).
+
+### PeerSession
+
+```cpp
+namespace native_ice::bridge {
+  class PeerSession {
+  public:
+    PeerSession(
+      std::int64_t localId,
+      std::int64_t remoteId,
+      std::string remoteLogin,
+      bool offerer,
+      bool forceRelay,
+      std::string bindAddress,
+      std::string gameAddress,
+      std::uint16_t gameLobbyPort,
+      PeerSessionCallbacks callbacks,
+      int duplicateMs = -1
+    );
+    ~PeerSession();
+    bool Start(const std::vector<netlink::IceServerConfig>& servers);
+    void OnRemoteIceMsg(const netlink::CandidatesMessage& msg);
+    void Tick(std::chrono::steady_clock::time_point now);
+    void PollUdpToIce();
+    std::uint16_t LocalUdpPort() const;
+    SocketHandle UdpSocket() const;
+    bool IsConnected() const;
+  };
+}
+```
+
+Pairs a local UDP loopback socket (`LocalUdpPort()`) with an [`IceAgent`](#iceagent) for one remote peer. See [Peer Session](learn.md#peer-session).
+
+### EncodeEchoPacket
+
+```cpp
+namespace native_ice::bridge {
+  std::vector<std::uint8_t> EncodeEchoPacket(std::uint64_t timestampMs);
+}
+```
+
+Builds a 9-byte **Echo Packet** (`0x00` prefix + big-endian `timestampMs`). See [Peer Session](learn.md#peer-session).
+
+### IsEchoPacket
+
+```cpp
+namespace native_ice::bridge {
+  bool IsEchoPacket(const std::uint8_t* data, std::size_t size);
+}
+```
+
+Returns `true` when `size == 9` and `data[0] == 0x00`. Used to intercept **Echo Packets** before forwarding UDP payloads to the game. See [Peer Session](learn.md#peer-session).
+
+### IceState
+
+```cpp
+namespace native_ice::netlink {
+  enum class IceState {
+    New = 0,
+    Checking,
+    Connected,
+    Completed,
+    Failed,
+    Disconnected
+  };
+}
+```
+
+Lifecycle states reported by [`IceAgent`](#iceagent). See [Peer Session](learn.md#peer-session).
+
+### IceStateName
+
+```cpp
+namespace native_ice::netlink {
+  const char* IceStateName(IceState state);
+}
+```
+
+Maps [`IceState`](#icestate) values to uppercase strings (`"NEW"`, `"CHECKING"`, `"CONNECTED"`, `"COMPLETED"`, `"FAILED"`, `"DISCONNECTED"`). See [Peer Session](learn.md#peer-session).
+
+### IceServerConfig
+
+```cpp
+namespace native_ice::netlink {
+  struct IceServerConfig {
+    std::string stunHost;
+    std::uint16_t stunPort = 3478;
+    std::string turnHost;
+    std::uint16_t turnPort = 3478;
+    std::string turnUsername;
+    std::string turnPassword;
+  };
+}
+```
+
+STUN/TURN server configuration passed to [`IceAgent::Start`](#iceagent). See [Signalling](learn.md#signalling).
+
+### IceAgentCallbacks
+
+```cpp
+namespace native_ice::netlink {
+  struct IceAgentCallbacks {
+    std::function<void(IceState state)> onStateChanged;
+    std::function<void()> onGatheringDone;
+    std::function<void(const std::uint8_t* data, std::size_t size)> onData;
+  };
+}
+```
+
+Callback table for [`IceAgent`](#iceagent). See [Peer Session](learn.md#peer-session).
+
+### IceAgent
+
+```cpp
+namespace native_ice::netlink {
+  class IceAgent {
+  public:
+    IceAgent(std::string bindAddress, IceAgentCallbacks callbacks);
+    ~IceAgent();
+    bool Start(const std::vector<IceServerConfig>& servers);
+    bool SetRemoteDescription(const std::string& sdp);
+    bool AddRemoteCandidate(const std::string& candidateSdp);
+    void SetRemoteGatheringDone();
+    std::string LocalDescription() const;
+    bool Send(const std::uint8_t* data, std::size_t size);
+    void Close();
+  };
+}
+```
+
+RAII wrapper around `libjuice`'s `juice_agent_t`. `Start()` returns `false` and destroys the agent if gathering fails. See [Peer Session](learn.md#peer-session).
+
+### Candidate
+
+```cpp
+namespace native_ice::netlink {
+  struct Candidate {
+    std::string foundation;
+    std::string protocol;
+    std::int64_t priority = 0;
+    std::string ip;
+    int port = 0;
+    std::string type;
+    int generation = 0;
+    std::string id;
+    std::optional<std::string> relAddr;
+    int relPort = 0;
+  };
+}
+```
+
+Single ICE **Candidate** record inside [`CandidatesMessage`](#candidatesmessage). See [Signalling](learn.md#signalling).
+
+### CandidatesMessage
+
+```cpp
+namespace native_ice::netlink {
+  struct CandidatesMessage {
+    std::int64_t srcId = 0;
+    std::int64_t destId = 0;
+    std::string ufrag;
+    std::string password;
+    std::vector<Candidate> candidates;
+  };
+}
+```
+
+ICE credentials and **Candidates** exchanged between peers during [Signalling](learn.md#signalling).
+
+### ParseCandidatesJson
+
+```cpp
+namespace native_ice::netlink {
+  std::optional<CandidatesMessage> ParseCandidatesJson(const nlohmann::json& j);
+}
+```
+
+Parses a JSON payload into [`CandidatesMessage`](#candidatesmessage), returning `std::nullopt` on invalid structure. See [Signalling](learn.md#signalling).
+
+### SerializeCandidatesJson
+
+```cpp
+namespace native_ice::netlink {
+  nlohmann::json SerializeCandidatesJson(const CandidatesMessage& msg);
+}
+```
+
+Serializes a [`CandidatesMessage`](#candidatesmessage) to JSON for [`onIceMsg`](#onicemsg). See [Signalling](learn.md#signalling).
+
+### BuildRemoteSdp
+
+```cpp
+namespace native_ice::netlink {
+  std::string BuildRemoteSdp(const CandidatesMessage& msg, bool forceRelay = false);
+}
+```
+
+Formats a [`CandidatesMessage`](#candidatesmessage) into an SDP string for [`IceAgent::SetRemoteDescription`](#iceagent). Drops non-`relay` candidates when `forceRelay` is `true`. See [Signalling](learn.md#signalling).
+
+### ParseLocalSdp
+
+```cpp
+namespace native_ice::netlink {
+  std::optional<CandidatesMessage> ParseLocalSdp(
+    std::int64_t srcId,
+    std::int64_t destId,
+    const std::string& sdp,
+    bool forceRelay = false
+  );
+}
+```
+
+Extracts `ufrag`, `password`, and [`Candidate`](#candidate) entries from [`IceAgent::LocalDescription`](#iceagent). Drops non-`relay` candidates when `forceRelay` is `true`. See [Signalling](learn.md#signalling).
+
+### ParseIceServersJson
+
+```cpp
+namespace native_ice::netlink {
+  std::vector<IceServerConfig> ParseIceServersJson(const nlohmann::json& serversArray);
+}
+```
+
+Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. See [Signalling](learn.md#signalling).

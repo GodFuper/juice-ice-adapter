@@ -264,3 +264,229 @@ TEST(PeerSessionTests, OffererRestartsOnEchoTimeout)
   offerer.Close();
   answerer.Close();
 }
+
+TEST(PeerSessionTests, RestartUnderActiveUdpTrafficIsThreadSafe)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+
+  std::optional<CandidatesMessage> msgFromA;
+  std::optional<CandidatesMessage> msgFromB;
+
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromA = msg; };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromB = msg; };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  PeerSession answerer(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", 15003, cbB);
+  ASSERT_TRUE(offerer.Start({}));
+  ASSERT_TRUE(answerer.Start({}));
+
+  bool sentA = false;
+  bool sentB = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer.Tick(now);
+    if (!sentA && msgFromA.has_value()) {
+      sentA = true;
+      answerer.OnRemoteIceMsg(*msgFromA);
+    }
+    if (!sentB && msgFromB.has_value()) {
+      sentB = true;
+      offerer.OnRemoteIceMsg(*msgFromB);
+    }
+    if (offerer.IsConnected() && answerer.IsConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(offerer.IsConnected());
+
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+  dst.sin_port = htons(offerer.LocalUdpPort());
+  const std::string payload = "traffic-during-restart";
+
+  for (int i = 0; i < 10; ++i) {
+    sendto(gameSockA, payload.data(), static_cast<int>(payload.size()), 0,
+           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    offerer.PollUdpToIce();
+    answerer.PollUdpToIce();
+    if (i == 5) {
+      offerer.Tick(std::chrono::steady_clock::now() + std::chrono::seconds(11));
+    } else {
+      offerer.Tick(std::chrono::steady_clock::now());
+    }
+    answerer.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  offerer.Close();
+  answerer.Close();
+  CloseSocket(gameSockA);
+}
+
+TEST(PeerSessionTests, OffererDoesNotRestartWhileReceivingGameData)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::optional<CandidatesMessage> msgFromA;
+  std::optional<CandidatesMessage> msgFromB;
+  int offererEmissions = 0;
+
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) {
+    msgFromA = msg;
+    ++offererEmissions;
+  };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromB = msg; };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  PeerSession answerer(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB);
+  ASSERT_TRUE(offerer.Start({}));
+  ASSERT_TRUE(answerer.Start({}));
+
+  bool sentA = false;
+  bool sentB = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer.Tick(now);
+    if (!sentA && msgFromA.has_value()) {
+      sentA = true;
+      answerer.OnRemoteIceMsg(*msgFromA);
+    }
+    if (!sentB && msgFromB.has_value()) {
+      sentB = true;
+      offerer.OnRemoteIceMsg(*msgFromB);
+    }
+    if (offerer.IsConnected() && answerer.IsConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(offerer.IsConnected());
+  const int initialEmissions = offererEmissions;
+
+  // Send a game datagram from B -> A and wait for A to receive it, refreshing keepalive.
+  sockaddr_in dstB{};
+  dstB.sin_family = AF_INET;
+  inet_pton(AF_INET, "127.0.0.1", &dstB.sin_addr);
+  dstB.sin_port = htons(answerer.LocalUdpPort());
+  const std::string keepalivePayload = "keepalive-data";
+  sendto(gameSockB, keepalivePayload.data(), static_cast<int>(keepalivePayload.size()), 0,
+         reinterpret_cast<const sockaddr*>(&dstB), sizeof(dstB));
+
+  const auto recvDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  bool gotKeepalive = false;
+  while (std::chrono::steady_clock::now() < recvDeadline) {
+    answerer.PollUdpToIce();
+    if (TryRecvUdp(gameSockA).ok) {
+      gotKeepalive = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(gotKeepalive);
+
+  // Advance Tick by 5s (well past initial connection, within 10s of the game datagram):
+  // offerer must stay connected and must not restart.
+  offerer.Tick(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+  EXPECT_TRUE(offerer.IsConnected());
+  EXPECT_EQ(offererEmissions, initialEmissions);
+
+  offerer.Close();
+  answerer.Close();
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}
+
+TEST(PeerSessionTests, DuplicateMsSendsDelayedCopy)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::optional<CandidatesMessage> msgFromA;
+  std::optional<CandidatesMessage> msgFromB;
+
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromA = msg; };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromB = msg; };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA, 15);
+  PeerSession answerer(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB);
+  ASSERT_TRUE(offerer.Start({}));
+  ASSERT_TRUE(answerer.Start({}));
+
+  bool sentA = false;
+  bool sentB = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer.Tick(now);
+    if (!sentA && msgFromA.has_value()) {
+      sentA = true;
+      answerer.OnRemoteIceMsg(*msgFromA);
+    }
+    if (!sentB && msgFromB.has_value()) {
+      sentB = true;
+      offerer.OnRemoteIceMsg(*msgFromB);
+    }
+    if (offerer.IsConnected() && answerer.IsConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(offerer.IsConnected());
+
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+  dst.sin_port = htons(offerer.LocalUdpPort());
+  const std::string payload = "dup-test";
+  sendto(gameSockA, payload.data(), static_cast<int>(payload.size()), 0,
+         reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+
+  int receivedCount = 0;
+  const auto recvDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < recvDeadline && receivedCount < 2) {
+    offerer.PollUdpToIce();
+    offerer.Tick(std::chrono::steady_clock::now());
+    answerer.Tick(std::chrono::steady_clock::now());
+    const auto res = TryRecvUdp(gameSockB);
+    if (res.ok && res.data == payload) {
+      ++receivedCount;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_EQ(receivedCount, 2);
+
+  offerer.Close();
+  answerer.Close();
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}

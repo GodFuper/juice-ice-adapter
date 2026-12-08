@@ -5,6 +5,7 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -16,12 +17,58 @@ jobs:
             preset: windows-x64-release
             build_dir: build/windows-x64-release
             extra_ctest_args: -C Release
+            adapter_exe: build/windows-x64-release/Release/juice-ice-adapter.exe
           - os: ubuntu-latest
             preset: linux-release
             build_dir: build/linux-release
             extra_ctest_args: ""
+            adapter_exe: build/linux-release/juice-ice-adapter
 
     runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/e2e/go.mod
+          cache: false
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --test-dir ${{ matrix.build_dir }} ${{ matrix.extra_ctest_args }} --output-on-failure
+
+      - name: E2E process & early-Idle tests
+        env:
+          JUICE_ADAPTER_EXE: ${{ github.workspace }}/${{ matrix.adapter_exe }}
+        working-directory: tests/e2e
+        run: go test -v ./...
+
+      - name: Check docs
+        run: python scripts/check-docs.py --compile-examples
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: juice-ice-adapter-${{ matrix.os }}
+          path: ${{ matrix.adapter_exe }}
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: linux-asan
+            env_vars: "ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+          - preset: linux-tsan
+            env_vars: "TSAN_OPTIONS=halt_on_error=1"
+
+    runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -33,4 +80,43 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }}
 
       - name: Test
-        run: ctest --test-dir ${{ matrix.build_dir }} ${{ matrix.extra_ctest_args }} --output-on-failure
+        run: ${{ matrix.env_vars }} ctest --test-dir build/${{ matrix.preset }} --timeout 60 --output-on-failure
+
+  net-compat:
+    runs-on: windows-latest
+    env:
+      ADAPTER_VERSION: "3.3.14"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/e2e/go.mod
+          cache: false
+
+      - name: Configure
+        run: cmake --preset windows-x64-release
+
+      - name: Build
+        run: cmake --build --preset windows-x64-release --target juice-ice-adapter
+
+      - name: Download faf-ice-adapter.jar
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/jar | Out-Null
+          $tag = $env:ADAPTER_VERSION
+          Invoke-WebRequest "https://github.com/FAForever/java-ice-adapter/releases/download/$tag/faf-ice-adapter-$tag-win.jar" -OutFile build/jar/faf-ice-adapter.jar
+
+      - name: Run 4-pair compatibility matrix
+        shell: pwsh
+        env:
+          JUICE_ADAPTER_EXE: ${{ github.workspace }}\build\windows-x64-release\Release\juice-ice-adapter.exe
+          FAF_ICE_ADAPTER_JAR: ${{ github.workspace }}\build\jar\faf-ice-adapter.jar
+        working-directory: tests/e2e
+        run: go test -v -run TestCompat ./...

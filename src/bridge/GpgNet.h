@@ -17,7 +17,7 @@ namespace native_ice::bridge
   };
 
   // Incremental decoder for Forged Alliance's binary GPGNet TCP framing:
-  //   uint32_le cmdLen + cmdBytes + uint8 argCount + args...
+  //   uint32_le cmdLen + cmdBytes + uint32_le argCount + args...
   //   arg: tag 0 (int32_le) | tag 1/2 (uint32_le strLen + strBytes)
   class GpgDecoder
   {
