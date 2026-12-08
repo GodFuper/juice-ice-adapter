@@ -40,6 +40,8 @@ juice-ice-adapter --id <player_id> --login <login> --rpc-port <port> --gpgnet-po
                   [--game-address <ip>] [--log-file <path>]
 ```
 
+For step-by-step walkthroughs, see [Quick start: CLI Bridge](docs/quickstart-cli.md) and [Quick start: C++ Core](docs/quickstart-cpp.md).
+
 ## CI & Releases
 
 - **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** runs `build-and-test` (`windows-2022` and `ubuntu-latest`, including `ctest`, Go E2E suite, and `scripts/check-docs.py`) and `sanitizers` (`linux-asan` / `linux-tsan`) on every push/PR to `master`. The `net-compat` job (`faf-ice-adapter.jar` compatibility matrix) is triggered manually via `workflow_dispatch`.
