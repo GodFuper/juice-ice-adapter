@@ -39,6 +39,8 @@ $env:JUICE_METRICS_DIR = "$PWD/results"
 go test -v -run TestCompat ./...
 ```
 
+In GitHub Actions, this 4-pair matrix runs as the `net-compat` job in `.github/workflows/ci.yml` when triggered manually via `workflow_dispatch`.
+
 ## 4. Real-game match (`jar` vs `juice`)
 
 ```powershell
