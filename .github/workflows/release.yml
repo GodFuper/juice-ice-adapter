@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            preset: windows-x64-release
+            build_dir: build/windows-x64-release
+            extra_ctest_args: -C Release
+            adapter_exe: build/windows-x64-release/Release/juice-ice-adapter.exe
+          - os: ubuntu-latest
+            preset: linux-release
+            build_dir: build/linux-release
+            extra_ctest_args: ""
+            adapter_exe: build/linux-release/juice-ice-adapter
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/e2e/go.mod
+          cache: false
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --test-dir ${{ matrix.build_dir }} ${{ matrix.extra_ctest_args }} --output-on-failure
+
+      - name: E2E tests
+        env:
+          JUICE_ADAPTER_EXE: ${{ github.workspace }}/${{ matrix.adapter_exe }}
+        working-directory: tests/e2e
+        run: go test -v ./...
+
+      - name: Stage Windows release asset
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "${{ matrix.adapter_exe }}" "dist/juice-ice-adapter.exe"
+
+      - name: Stage Linux release asset
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/juice-ice-adapter-${RELEASE_TAG}-linux-x64.tar.gz" -C "$(dirname "${{ matrix.adapter_exe }}")" "$(basename "${{ matrix.adapter_exe }}")"
+
+      - name: Upload staged asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "juice-ice-adapter $RELEASE_TAG" \
+              --generate-notes
+          fi
