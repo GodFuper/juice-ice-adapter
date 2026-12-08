@@ -22,6 +22,47 @@ TEST(SmokeTests, GpgNetRoundTrip)
   EXPECT_EQ(std::get<std::string>(out.args[2]), "Player");
 }
 
+TEST(SmokeTests, GpgNetHandlesFragmentationAndInvalidFrames)
+{
+  using namespace native_ice::bridge;
+  const auto bytes1 = EncodeGpgMessage(GpgMessage{"GameState", {std::string{"Idle"}}});
+  const auto bytes2 = EncodeGpgMessage(GpgMessage{"HostGame", {std::string{"scmp_009"}}});
+
+  std::vector<std::uint8_t> stream;
+  stream.insert(stream.end(), bytes1.begin(), bytes1.end());
+  stream.insert(stream.end(), bytes2.begin(), bytes2.end());
+
+  GpgDecoder decoder;
+  std::vector<GpgMessage> decoded;
+  for (std::uint8_t b : stream) {
+    decoder.Feed(&b, 1);
+    GpgMessage msg;
+    bool invalid = false;
+    while (decoder.Pop(msg, &invalid)) {
+      EXPECT_FALSE(invalid);
+      decoded.push_back(std::move(msg));
+    }
+    EXPECT_FALSE(invalid);
+  }
+  ASSERT_EQ(decoded.size(), 2u);
+  EXPECT_EQ(decoded[0].command, "GameState");
+  EXPECT_EQ(decoded[1].command, "HostGame");
+
+  // Oversized command length (0x00010000 = 65536 > 1024) must flag invalid and not wedge decoder.
+  const std::uint8_t badHeader[] = {0x00, 0x00, 0x01, 0x00, 0x00};
+  decoder.Feed(badHeader, sizeof(badHeader));
+  GpgMessage out;
+  bool invalid = false;
+  EXPECT_FALSE(decoder.Pop(out, &invalid));
+  EXPECT_TRUE(invalid);
+
+  decoder.Feed(bytes1.data(), bytes1.size());
+  invalid = false;
+  ASSERT_TRUE(decoder.Pop(out, &invalid));
+  EXPECT_FALSE(invalid);
+  EXPECT_EQ(out.command, "GameState");
+}
+
 TEST(SmokeTests, IceStateNamesMatchJavaAdapter)
 {
   using namespace native_ice::netlink;

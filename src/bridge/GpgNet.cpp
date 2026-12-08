@@ -35,8 +35,11 @@ namespace native_ice::bridge
     mBuf.insert(mBuf.end(), data, data + size);
   }
 
-  bool GpgDecoder::Pop(GpgMessage& out)
+  bool GpgDecoder::Pop(GpgMessage& out, bool* invalid)
   {
+    if (invalid != nullptr) {
+      *invalid = false;
+    }
     std::size_t pos = mReadPos;
     const std::size_t end = mBuf.size();
     if (end - pos < 4) {
@@ -44,7 +47,15 @@ namespace native_ice::bridge
     }
     const std::uint32_t cmdLen = ReadU32(mBuf.data() + pos);
     pos += 4;
-    if (cmdLen > 1024 || end - pos < cmdLen + 1) {
+    if (cmdLen > 1024) {
+      if (invalid != nullptr) {
+        *invalid = true;
+      }
+      mBuf.clear();
+      mReadPos = 0;
+      return false;
+    }
+    if (end - pos < cmdLen + 1) {
       return false;
     }
     std::string cmd(reinterpret_cast<const char*>(mBuf.data() + pos), cmdLen);
@@ -72,7 +83,15 @@ namespace native_ice::bridge
         }
         const std::uint32_t strLen = ReadU32(mBuf.data() + pos);
         pos += 4;
-        if (strLen > 1024 * 1024 || end - pos < strLen) {
+        if (strLen > 1024 * 1024) {
+          if (invalid != nullptr) {
+            *invalid = true;
+          }
+          mBuf.clear();
+          mReadPos = 0;
+          return false;
+        }
+        if (end - pos < strLen) {
           return false;
         }
         std::string str(reinterpret_cast<const char*>(mBuf.data() + pos), strLen);

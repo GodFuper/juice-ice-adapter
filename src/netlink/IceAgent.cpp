@@ -28,13 +28,6 @@ namespace native_ice::netlink
       }
     }
 
-    void OnJuiceCandidate(juice_agent_t* /*agent*/, const char* sdp, void* userPtr)
-    {
-      if (auto* self = static_cast<IceAgent*>(userPtr)) {
-        self->DispatchCandidate(sdp);
-      }
-    }
-
     void OnJuiceGatheringDone(juice_agent_t* /*agent*/, void* userPtr)
     {
       if (auto* self = static_cast<IceAgent*>(userPtr)) {
@@ -119,7 +112,6 @@ namespace native_ice::netlink
     }
 
     config.cb_state_changed = &OnJuiceStateChanged;
-    config.cb_candidate = &OnJuiceCandidate;
     config.cb_gathering_done = &OnJuiceGatheringDone;
     config.cb_recv = &OnJuiceRecv;
     config.user_ptr = this;
@@ -129,7 +121,13 @@ namespace native_ice::netlink
       return false;
     }
 
-    return juice_gather_candidates(mAgent) == JUICE_ERR_SUCCESS;
+    if (juice_gather_candidates(mAgent) != JUICE_ERR_SUCCESS) {
+      juice_agent* agent = mAgent;
+      mAgent = nullptr;
+      juice_destroy(agent);
+      return false;
+    }
+    return true;
   }
 
   bool IceAgent::SetRemoteDescription(const std::string& sdp)
@@ -197,13 +195,6 @@ namespace native_ice::netlink
   {
     if (mCallbacks.onStateChanged) {
       mCallbacks.onStateChanged(state);
-    }
-  }
-
-  void IceAgent::DispatchCandidate(const char* sdp)
-  {
-    if (sdp != nullptr && mCallbacks.onCandidate) {
-      mCallbacks.onCandidate(std::string(sdp));
     }
   }
 

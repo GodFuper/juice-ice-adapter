@@ -19,7 +19,6 @@ namespace native_ice::bridge
   struct BridgeOptions
   {
     std::int64_t id = 0;
-    std::int64_t gameId = 0;
     std::string login;
     std::uint16_t rpcPort = 0;
     std::uint16_t gpgnetPort = 0;
@@ -55,6 +54,7 @@ namespace native_ice::bridge
     int Run();
     void PollOnce();
     void RequestStop();
+    bool IsStopped() const { return mQuit; }
 
     std::uint16_t RpcPort() const { return mActualRpcPort; }
     std::uint16_t GpgnetPort() const { return mActualGpgnetPort; }

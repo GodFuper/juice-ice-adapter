@@ -36,7 +36,6 @@ namespace native_ice::netlink
   struct IceAgentCallbacks
   {
     std::function<void(IceState state)> onStateChanged;
-    std::function<void(const std::string& candidateSdp)> onCandidate;
     std::function<void()> onGatheringDone;
     std::function<void(const std::uint8_t* data, std::size_t size)> onData;
   };
@@ -62,7 +61,6 @@ namespace native_ice::netlink
 
     // Internal dispatchers called by libjuice C callbacks.
     void DispatchStateChanged(IceState state);
-    void DispatchCandidate(const char* sdp);
     void DispatchGatheringDone();
     void DispatchRecv(const char* data, std::size_t size);
 

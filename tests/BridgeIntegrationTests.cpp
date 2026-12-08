@@ -359,3 +359,29 @@ TEST(BridgeIntegrationTests, ParseBridgeArgsValidatesPortRange)
   EXPECT_EQ(opt.gpgnetPort, 0);
   EXPECT_EQ(opt.lobbyPort, 20000);
 }
+
+TEST(BridgeIntegrationTests, ProcessesFinalQuitBeforeClientClose)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  Logger log("");
+  BridgeOptions opt;
+  opt.id = 88;
+  opt.login = "QuitPlayer";
+  Bridge bridge(opt, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  bridge.PollOnce();
+
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "quit"}, {"params", nlohmann::json::array()}});
+  CloseSocket(rpc);
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline && !bridge.IsStopped()) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(bridge.IsStopped());
+}

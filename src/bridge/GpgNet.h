@@ -23,7 +23,7 @@ namespace native_ice::bridge
   {
   public:
     void Feed(const std::uint8_t* data, std::size_t size);
-    bool Pop(GpgMessage& out);
+    bool Pop(GpgMessage& out, bool* invalid = nullptr);
 
   private:
     std::vector<std::uint8_t> mBuf;

@@ -162,7 +162,7 @@ namespace native_ice::bridge
     if (mUdp == kInvalidSocket || !mAgent) {
       return;
     }
-    std::uint8_t buf[65536]{};
+    std::uint8_t buf[65536];
     buf[0] = static_cast<std::uint8_t>('d');
     while (true) {
       sockaddr_in from{};
