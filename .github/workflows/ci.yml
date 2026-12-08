@@ -68,7 +68,7 @@ jobs:
           - preset: linux-asan
             env_vars: "ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
           - preset: linux-tsan
-            env_vars: "TSAN_OPTIONS=halt_on_error=1:suppressions=${{ github.workspace }}/.github/tsan.supp"
+            env_vars: 'TSAN_OPTIONS="halt_on_error=1:suppressions=$GITHUB_WORKSPACE/.github/tsan.supp"'
 
     runs-on: ubuntu-latest
 
