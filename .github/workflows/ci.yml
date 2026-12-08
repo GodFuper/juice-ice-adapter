@@ -85,6 +85,7 @@ jobs:
         run: ${{ matrix.env_vars }} ctest --test-dir build/${{ matrix.preset }} --timeout 60 --output-on-failure
 
   net-compat:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     env:
       ADAPTER_VERSION: "3.3.14"

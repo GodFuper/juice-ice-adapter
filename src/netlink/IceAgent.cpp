@@ -132,38 +132,54 @@ namespace native_ice::netlink
 
   bool IceAgent::SetRemoteDescription(const std::string& sdp)
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent == nullptr) {
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent == nullptr) {
       return false;
     }
-    return juice_set_remote_description(mAgent, sdp.c_str()) == JUICE_ERR_SUCCESS;
+    return juice_set_remote_description(agent, sdp.c_str()) == JUICE_ERR_SUCCESS;
   }
 
   bool IceAgent::AddRemoteCandidate(const std::string& candidateSdp)
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent == nullptr) {
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent == nullptr) {
       return false;
     }
-    return juice_add_remote_candidate(mAgent, candidateSdp.c_str()) == JUICE_ERR_SUCCESS;
+    return juice_add_remote_candidate(agent, candidateSdp.c_str()) == JUICE_ERR_SUCCESS;
   }
 
   void IceAgent::SetRemoteGatheringDone()
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent != nullptr) {
-      juice_set_remote_gathering_done(mAgent);
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent != nullptr) {
+      juice_set_remote_gathering_done(agent);
     }
   }
 
   std::string IceAgent::LocalDescription() const
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent == nullptr) {
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent == nullptr) {
       return {};
     }
     char buf[16384]{};
-    if (juice_get_local_description(mAgent, buf, sizeof(buf)) != JUICE_ERR_SUCCESS) {
+    if (juice_get_local_description(agent, buf, sizeof(buf)) != JUICE_ERR_SUCCESS) {
       return {};
     }
     return std::string(buf);
@@ -171,11 +187,18 @@ namespace native_ice::netlink
 
   bool IceAgent::Send(const std::uint8_t* data, std::size_t size)
   {
-    std::lock_guard lock(mMutex);
-    if (mAgent == nullptr || data == nullptr || size == 0) {
+    if (data == nullptr || size == 0) {
       return false;
     }
-    return juice_send(mAgent, reinterpret_cast<const char*>(data), size) == JUICE_ERR_SUCCESS;
+    juice_agent* agent = nullptr;
+    {
+      std::lock_guard lock(mMutex);
+      agent = mAgent;
+    }
+    if (agent == nullptr) {
+      return false;
+    }
+    return juice_send(agent, reinterpret_cast<const char*>(data), size) == JUICE_ERR_SUCCESS;
   }
 
   void IceAgent::Close()
