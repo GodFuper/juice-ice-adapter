@@ -197,6 +197,16 @@ namespace native_ice::bridge
     } else if (method == "status") {
       const nlohmann::json result = cb.onStatus ? cb.onStatus() : nlohmann::json::object();
       QueueResult(id, result.dump(-1, ' ', true));
+    } else if (method == "setKeepSessionOnGameExit") {
+      if (params.size() < 1 || !params[0].is_number_integer()) {
+        QueueError(id, -32602, "Invalid params for setKeepSessionOnGameExit");
+        return;
+      }
+      if (cb.onSetKeepSessionOnGameExit) cb.onSetKeepSessionOnGameExit(params[0].get<std::int64_t>());
+      QueueResult(id, nullptr);
+    } else if (method == "peerPorts") {
+      const nlohmann::json result = cb.onPeerPorts ? cb.onPeerPorts() : nlohmann::json::object();
+      QueueResult(id, result);
     } else {
       QueueError(id, -32601, "Method not found: " + method);
     }

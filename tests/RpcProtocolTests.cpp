@@ -227,3 +227,42 @@ TEST(RpcProtocolTests, CapsPendingNotificationsWhileDisconnected)
   EXPECT_EQ(nlohmann::json::parse(out.front())["params"][0], "104");
   EXPECT_EQ(nlohmann::json::parse(out.back())["params"][0], "4199");
 }
+
+TEST(RpcProtocolTests, SetKeepSessionOnGameExitAndPeerPorts)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+  RpcCallbacks cb;
+
+  std::int64_t keepSeconds = -1;
+  cb.onSetKeepSessionOnGameExit = [&](std::int64_t s) { keepSeconds = s; };
+  cb.onPeerPorts = [&]() {
+    return nlohmann::json{
+      {"lobbyPort", 20500},
+      {"peers", {{"42", 20501}}}
+    };
+  };
+
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"setKeepSessionOnGameExit","params":[30]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"setKeepSessionOnGameExit","params":["bad"]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":3,"method":"setKeepSessionOnGameExit","params":[]})", cb);
+  rpc.HandleLine(R"({"jsonrpc":"2.0","id":4,"method":"peerPorts","params":[]})", cb);
+
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 4u);
+  EXPECT_EQ(keepSeconds, 30);
+
+  const auto r1 = nlohmann::json::parse(out[0]);
+  EXPECT_TRUE(r1["result"].is_null());
+
+  const auto r2 = nlohmann::json::parse(out[1]);
+  EXPECT_EQ(r2["error"]["code"], -32602);
+
+  const auto r3 = nlohmann::json::parse(out[2]);
+  EXPECT_EQ(r3["error"]["code"], -32602);
+
+  const auto r4 = nlohmann::json::parse(out[3]);
+  ASSERT_TRUE(r4["result"].is_object());
+  EXPECT_EQ(r4["result"]["lobbyPort"], 20500);
+  EXPECT_EQ(r4["result"]["peers"]["42"], 20501);
+}

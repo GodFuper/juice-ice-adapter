@@ -22,6 +22,8 @@ namespace native_ice::bridge
     std::function<void(std::int64_t remoteId, const nlohmann::json& msg)> onIceMsg;
     std::function<void(const std::string& header, const nlohmann::json& args)> onSendToGpgNet;
     std::function<nlohmann::json()> onStatus;
+    std::function<void(std::int64_t seconds)> onSetKeepSessionOnGameExit;
+    std::function<nlohmann::json()> onPeerPorts;
   };
 
   class RpcProtocol

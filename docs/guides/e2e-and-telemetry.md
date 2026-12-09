@@ -2,6 +2,16 @@
 
 Run the Go end-to-end suite in `tests/e2e` against the compiled `juice-ice-adapter` binary, `faf-ice-adapter.jar`, and Forged Alliance, and collect JSONL telemetry for charting.
 
+| File | Scope | Key helpers / requirements |
+|---|---|---|
+| `tests/e2e/process_test.go` | Adapter process & GPGNet lifecycle (no game exe) | `findAdapterExe`, `NewRpcClient`, `EncodeGpgMessage` |
+| `tests/e2e/impair_test.go` | Loss, jitter, burst, partition, `--duplicate-ms` | `ImpairProxy`, `FakeGame` |
+| `tests/e2e/compat_test.go` | 2-player matrix (`juice` / `faf-ice-adapter.jar`) | Needs `FAF_ICE_ADAPTER_JAR` + `FAF_JAVA_EXE` |
+| `tests/e2e/realgame_test.go` | Real Forged Alliance match | Needs `FAF_GAME_EXE` |
+| `tests/e2e/rpc.go` | JSON-RPC & GPGNet test client | `RpcClient.Call` returns `RpcMessage{Result json.RawMessage}` |
+
+For fast iteration on a new Go E2E test, run `scripts/verify.ps1 -SkipE2E` and `go test -v -count=1 -run <TestName> ./...` in `tests/e2e`, then run full `scripts/verify.ps1` once before committing.
+
 ## 1. Local configuration (`.env`)
 
 Copy `.env.example` to `.env` at the repository root and set your local paths (`.env` is gitignored and auto-loaded by `tests/e2e`):

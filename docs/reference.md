@@ -146,6 +146,22 @@ Closes the [Peer Session](learn.md#peer-session) for `id` and sends `DisconnectF
 
 Sets the lobby init mode (`"auto"` -> `1`, otherwise `0`) sent in `CreateLobby` over [GPGNet](learn.md#gpgnet).
 
+### setKeepSessionOnGameExit
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"setKeepSessionOnGameExit","params":[30]}
+```
+
+Keeps active peer sessions and their local UDP ports alive for `seconds` (clamped to `[0, 86400]`) when the [GPGNet](learn.md#gpgnet) connection drops while `GameState` is `"Launching"`, allowing a restarted game to resume over the same `lobbyPort` and peer links. `0` (the default) closes peers immediately on exit.
+
+### peerPorts
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"peerPorts","params":[]}
+```
+
+Returns a JSON object `{"lobbyPort": <int>, "peers": {"<id>": <localUdpPort>, ...}}` with the adapter's lobby UDP port and each active [Peer Session](learn.md#peer-session)'s local UDP port.
+
 ### setIceServers
 
 ```json
@@ -643,4 +659,5 @@ Wire and lifecycle rules required for drop-in parity with `faf-ice-adapter.jar` 
 - **JSON-string payloads:** `status` (`result`) and `onIceMsg` (`params[2]`) are serialized as JSON-encoded strings on the wire; `iceMsg` (`params[1]`) accepts both a JSON object and a JSON-encoded string.
 - **Candidate telemetry in `status`:** Each entry in `relays[].ice` reports `loc_cand_addr`, `loc_cand_type`, `rem_cand_addr`, and `rem_cand_type` (`host`, `srflx`, `prflx`, `relay`, or `""` before selection).
 - **Peer & GPGNet lifecycle:** Disconnecting or replacing an active GPGNet client closes all peers and emits `onConnected(localId, remoteId, false)` and `onIceConnectionStateChanged(..., "Disconnected")`. Disconnecting a peer via `disconnectFromPeer` emits the same down notifications when applicable.
-- **RPC disconnect:** Closing or failing the RPC client stops the adapter unless a GPGNet game is in an active match (`mGpgClient != kInvalidSocket` and `GameState` is neither `"None"` nor `"Idle"`).
+- **Session hold on game exit:** When `setKeepSessionOnGameExit(seconds)` is set to `> 0` and GPGNet disconnects while `GameState` is `"Launching"` with active peers, peers and `lobbyPort` are retained until a new game connects or the timeout expires (and `peerPorts()` exposes those ports as a JSON object).
+- **RPC disconnect:** Closing or failing the RPC client stops the adapter unless a GPGNet game is in an active match (`mGpgClient != kInvalidSocket` and `GameState` is neither `"None"` nor `"Idle"`, or a session hold is active).

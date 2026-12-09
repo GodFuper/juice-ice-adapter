@@ -2,6 +2,7 @@
 
 #include "netlink/Signal.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -322,22 +323,27 @@ namespace native_ice::bridge
 
       int timeoutMs = 250;
       const auto beforePoll = std::chrono::steady_clock::now();
+      auto considerDeadline = [&](const std::optional<std::chrono::steady_clock::time_point>& deadline) {
+        if (!deadline) {
+          return;
+        }
+        if (*deadline <= beforePoll) {
+          timeoutMs = 0;
+          return;
+        }
+        const auto deltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          *deadline - beforePoll + std::chrono::microseconds(999)
+        ).count();
+        if (deltaMs < timeoutMs) {
+          timeoutMs = static_cast<int>(deltaMs);
+        }
+      };
+      considerDeadline(mSessionHoldDeadline);
       for (const auto& [id, peer] : mPeers) {
-        if (!peer) {
+        if (!peer || timeoutMs == 0) {
           continue;
         }
-        if (const auto wakeup = peer->NextWakeup()) {
-          if (*wakeup <= beforePoll) {
-            timeoutMs = 0;
-            break;
-          }
-          const auto deltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            *wakeup - beforePoll + std::chrono::microseconds(999)
-          ).count();
-          if (deltaMs < timeoutMs) {
-            timeoutMs = static_cast<int>(deltaMs);
-          }
-        }
+        considerDeadline(peer->NextWakeup());
       }
 
       int ready = 0;
@@ -414,6 +420,7 @@ namespace native_ice::bridge
           peer->Tick(now);
         }
       }
+      CheckSessionHoldTimeout(now);
 
       queueRpcOutgoing();
       if (!mRpcOut.empty()) {
@@ -452,6 +459,7 @@ namespace native_ice::bridge
         peer->Tick(now);
       }
     }
+    CheckSessionHoldTimeout(now);
 
     queueRpcOutgoing();
     FlushTcp(mRpcClient, mRpcOut);
@@ -460,7 +468,52 @@ namespace native_ice::bridge
 
   bool Bridge::IsInActiveMatch() const
   {
+    if (mSessionHoldDeadline.has_value()) {
+      return true;
+    }
     return mGpgClient != kInvalidSocket && mGameState != "None" && mGameState != "Idle";
+  }
+
+  bool Bridge::ShouldHoldSessionOnExit() const
+  {
+    return mKeepSessionSeconds > 0 && mGameState == "Launching" && !mPeers.empty();
+  }
+
+  void Bridge::StartSessionHold()
+  {
+    mSessionHoldDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(mKeepSessionSeconds);
+    mLog.Write("Keeping session for " + std::to_string(mKeepSessionSeconds) + " s for a restarted game");
+  }
+
+  void Bridge::CancelSessionHold()
+  {
+    mSessionHoldDeadline.reset();
+  }
+
+  void Bridge::CheckSessionHoldTimeout(std::chrono::steady_clock::time_point now)
+  {
+    if (!mSessionHoldDeadline.has_value() || mGpgClient != kInvalidSocket || now < *mSessionHoldDeadline) {
+      return;
+    }
+    CancelSessionHold();
+    mLog.Write("No game came back before hold timeout, closing peers");
+    CloseAllPeers();
+    if (mRpcClient == kInvalidSocket && !IsInActiveMatch()) {
+      mLog.Write("Stopping adapter after session hold timeout with no RPC client");
+      RequestStop();
+    }
+  }
+
+  void Bridge::HandleGpgDisconnect(const std::string& logReason)
+  {
+    const bool hold = ShouldHoldSessionOnExit();
+    ResetGpgClient(true, !hold);
+    mLog.Write(logReason);
+    if (hold) {
+      StartSessionHold();
+    } else {
+      CancelSessionHold();
+    }
   }
 
   void Bridge::HandleRpcClientLost(const std::string& logReason)
@@ -596,7 +649,9 @@ namespace native_ice::bridge
     }
     SetNonBlocking(client);
     const bool wasConnected = (mGpgClient != kInvalidSocket);
-    ResetGpgClient(wasConnected, wasConnected);
+    const bool keepPeers = wasConnected && ShouldHoldSessionOnExit();
+    CancelSessionHold();
+    ResetGpgClient(wasConnected, wasConnected && !keepPeers);
     mGpgClient = client;
     mRpc.NotifyConnectionStateChanged("Connected");
     mLog.Write("GPGNet game client connected");
@@ -624,8 +679,7 @@ namespace native_ice::bridge
         break;
       }
       const int err = LastSocketError();
-      ResetGpgClient(true, true);
-      mLog.Write("GPGNet game client recv failed, err=" + std::to_string(err) + ", disconnected");
+      HandleGpgDisconnect("GPGNet game client recv failed, err=" + std::to_string(err) + ", disconnected");
       return;
     }
 
@@ -636,8 +690,9 @@ namespace native_ice::bridge
     }
 
     if (invalid || closed) {
-      ResetGpgClient(true, true);
-      mLog.Write(invalid ? "GPGNet game client sent invalid frame, disconnected" : "GPGNet game client disconnected");
+      HandleGpgDisconnect(
+        invalid ? "GPGNet game client sent invalid frame, disconnected" : "GPGNet game client disconnected"
+      );
     }
   }
 
@@ -709,8 +764,7 @@ namespace native_ice::bridge
         if (sock == mRpcClient) {
           HandleRpcClientLost("RPC client send failed, disconnected");
         } else if (sock == mGpgClient) {
-          ResetGpgClient(true, true);
-          mLog.Write("GPGNet client send failed, disconnected");
+          HandleGpgDisconnect("GPGNet client send failed, disconnected");
         } else {
           CloseSocket(sock);
         }
@@ -906,6 +960,30 @@ namespace native_ice::bridge
           {"game_state", mGameState}
         }},
         {"relays", std::move(relays)}
+      };
+    };
+    cb.onSetKeepSessionOnGameExit = [this](std::int64_t seconds) {
+      mKeepSessionSeconds = std::clamp<std::int64_t>(seconds, 0, 86400);
+      mLog.Write("setKeepSessionOnGameExit=" + std::to_string(mKeepSessionSeconds));
+      if (mSessionHoldDeadline.has_value()) {
+        if (mKeepSessionSeconds == 0) {
+          CancelSessionHold();
+          CloseAllPeers();
+        } else {
+          StartSessionHold();
+        }
+      }
+    };
+    cb.onPeerPorts = [this]() {
+      nlohmann::json peers = nlohmann::json::object();
+      for (const auto& [id, peer] : mPeers) {
+        if (peer) {
+          peers[std::to_string(id)] = peer->LocalUdpPort();
+        }
+      }
+      return nlohmann::json{
+        {"lobbyPort", mLobbyPort},
+        {"peers", std::move(peers)}
       };
     };
     return cb;

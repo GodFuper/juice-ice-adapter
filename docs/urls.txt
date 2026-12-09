@@ -80,6 +80,7 @@ reference.md#parsebridgeargs
 reference.md#parsecandidatesjson
 reference.md#parseiceserversjson
 reference.md#parselocalsdp
+reference.md#peerports
 reference.md#peersession
 reference.md#peersessioncallbacks
 reference.md#quit
@@ -89,5 +90,6 @@ reference.md#rpcprotocol
 reference.md#sendtogpgnet
 reference.md#serializecandidatesjson
 reference.md#seticeservers
+reference.md#setkeepsessionongameexit
 reference.md#setlobbyinitmode
 reference.md#status

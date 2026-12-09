@@ -389,3 +389,131 @@ func TestAutoInitModeCreateLobbyAfterRpc(t *testing.T) {
 
 	_, _ = rpc.Call("quit")
 }
+
+func TestProcessKeepSessionOnGameExit(t *testing.T) {
+	exe := findAdapterExe(t)
+	rpcPort := freeTcpPort(t)
+	gpgPort := freeTcpPort(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, exe,
+		"--id", "101",
+		"--login", "HoldPlayer",
+		"--rpc-port", strconv.Itoa(rpcPort),
+		"--gpgnet-port", strconv.Itoa(gpgPort),
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	rpcConn, err := dialRpcWithRetry(ctx, rpcPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rpcConn.Close()
+
+	gpgDisconnected := make(chan struct{}, 4)
+	rpc := NewRpcClient(rpcConn, func(msg RpcMessage) {
+		if msg.Method == "onConnectionStateChanged" && len(msg.Params) >= 1 {
+			var st string
+			if json.Unmarshal(msg.Params[0], &st) == nil && st == "Disconnected" {
+				select {
+				case gpgDisconnected <- struct{}{}:
+				default:
+				}
+			}
+		}
+	})
+
+	gpgConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", gpgPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpgConn.Close()
+
+	if _, err := rpc.Call("setKeepSessionOnGameExit", 5); err != nil {
+		t.Fatalf("setKeepSessionOnGameExit: %v", err)
+	}
+	if _, err := rpc.Call("connectToPeer", "Peer2", 202, true); err != nil {
+		t.Fatalf("connectToPeer: %v", err)
+	}
+
+	launchBytes, err := EncodeGpgMessage(GpgMessage{Command: "GameState", Args: []any{"Launching"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gpgConn.Write(launchBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	type peerPortsResult struct {
+		LobbyPort int32            `json:"lobbyPort"`
+		Peers     map[string]int32 `json:"peers"`
+	}
+	getPeerPorts := func() peerPortsResult {
+		raw, err := rpc.Call("peerPorts")
+		if err != nil {
+			t.Fatalf("peerPorts: %v", err)
+		}
+		var res peerPortsResult
+		if err := json.Unmarshal(raw.Result, &res); err != nil {
+			t.Fatalf("unmarshal peerPorts %s: %v", string(raw.Result), err)
+		}
+		return res
+	}
+
+	before := getPeerPorts()
+	if before.LobbyPort <= 0 || before.Peers["202"] <= 0 {
+		t.Fatalf("unexpected peerPorts before exit: %+v", before)
+	}
+
+	_ = gpgConn.Close()
+	select {
+	case <-gpgDisconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onConnectionStateChanged(Disconnected)")
+	}
+
+	duringHold := getPeerPorts()
+	if duringHold.LobbyPort != before.LobbyPort || duringHold.Peers["202"] != before.Peers["202"] {
+		t.Fatalf("peerPorts changed during hold: before=%+v duringHold=%+v", before, duringHold)
+	}
+
+	gpgConn2, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", gpgPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gpgConn2.Close()
+
+	idleBytes, err := EncodeGpgMessage(GpgMessage{Command: "GameState", Args: []any{"Idle"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gpgConn2.Write(idleBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	r := bufio.NewReader(gpgConn2)
+	_ = gpgConn2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	m, err := ReadGpgMessage(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Command != "CreateLobby" || len(m.Args) < 2 {
+		t.Fatalf("expected CreateLobby, got %+v", m)
+	}
+	gotLobbyPort, ok := m.Args[1].(int32)
+	if !ok || gotLobbyPort != before.LobbyPort {
+		t.Fatalf("expected CreateLobby lobbyPort=%d, got %v", before.LobbyPort, m.Args[1])
+	}
+
+	_, _ = rpc.Call("quit")
+}

@@ -7,11 +7,13 @@
 #include "netlink/IceAgent.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -67,6 +69,11 @@ namespace native_ice::bridge
     bool AcceptGpg();
     void ReadGpg();
     bool IsInActiveMatch() const;
+    bool ShouldHoldSessionOnExit() const;
+    void StartSessionHold();
+    void CancelSessionHold();
+    void CheckSessionHoldTimeout(std::chrono::steady_clock::time_point now);
+    void HandleGpgDisconnect(const std::string& logReason);
     void HandleRpcClientLost(const std::string& logReason);
     void HandleGpgMessage(const GpgMessage& msg);
     void ResetGpgClient(bool notifyDisconnected, bool closePeers);
@@ -104,6 +111,8 @@ namespace native_ice::bridge
     bool mGameInLobby = false;
     std::vector<GpgMessage> mPendingLobbyMessages;
     std::vector<netlink::IceServerConfig> mIceServers;
+    std::int64_t mKeepSessionSeconds = 0;
+    std::optional<std::chrono::steady_clock::time_point> mSessionHoldDeadline;
 
     struct PollTag
     {
