@@ -90,7 +90,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     env:
-      ADAPTER_VERSION: "3.3.14"
+      ADAPTER_VERSION: "3.4.2"
 
     steps:
       - uses: actions/checkout@v4

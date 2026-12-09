@@ -346,11 +346,65 @@ func runCompatPair(t *testing.T, scenario string, kindA, kindB adapterKind, forc
 		}
 	}
 
+	for _, p := range []*playerHarness{pA, pB} {
+		resp, err := p.rpc.Call("status")
+		if err != nil {
+			t.Fatalf("%s status: %v", p.login, err)
+		}
+		var statusStr string
+		if err := json.Unmarshal(resp.Result, &statusStr); err != nil {
+			t.Fatalf("%s status result must be JSON string: %v (%s)", p.login, err, string(resp.Result))
+		}
+		var st struct {
+			Relays []struct {
+				Ice struct {
+					Connected   bool   `json:"connected"`
+					LocCandType string `json:"loc_cand_type"`
+					RemCandType string `json:"rem_cand_type"`
+				} `json:"ice"`
+			} `json:"relays"`
+		}
+		if err := json.Unmarshal([]byte(statusStr), &st); err != nil {
+			t.Fatalf("%s status JSON parse: %v", p.login, err)
+		}
+		if len(st.Relays) != 1 || !st.Relays[0].Ice.Connected {
+			t.Fatalf("%s status expected 1 connected relay, got %+v", p.login, st.Relays)
+		}
+		// On localhost loopback, --force-relay filters signalled candidates (checked via sawRelay above),
+		// but both jar and juice may still select a host/prflx pair locally per RFC 8445.
+		if st.Relays[0].Ice.LocCandType == "" || st.Relays[0].Ice.RemCandType == "" {
+			t.Fatalf("%s status missing candidate types: %+v", p.login, st.Relays[0].Ice)
+		}
+	}
+
 	if _, err := pA.rpc.Call("disconnectFromPeer", pB.uid); err != nil {
 		t.Fatalf("A disconnectFromPeer: %v", err)
 	}
 	if _, err := pB.rpc.Call("disconnectFromPeer", pA.uid); err != nil {
 		t.Fatalf("B disconnectFromPeer: %v", err)
+	}
+
+	downDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(downDeadline) {
+		pA.mu.Lock()
+		upA := pA.connected[pB.uid]
+		pA.mu.Unlock()
+		pB.mu.Lock()
+		upB := pB.connected[pA.uid]
+		pB.mu.Unlock()
+		if !upA && !upB {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	pA.mu.Lock()
+	upA := pA.connected[pB.uid]
+	pA.mu.Unlock()
+	pB.mu.Lock()
+	upB := pB.connected[pA.uid]
+	pB.mu.Unlock()
+	if upA || upB {
+		t.Fatalf("expected onConnected(false) after disconnectFromPeer (A=%v, B=%v)", upA, upB)
 	}
 
 	if fe := pA.rpc.FramingError(); fe != nil {
@@ -381,4 +435,128 @@ func TestCompatJarJuiceDirect(t *testing.T) {
 
 func TestCompatJarJuiceRelay(t *testing.T) {
 	runCompatPair(t, "CompatJarJuiceRelay", kindJar, kindJuice, true)
+}
+
+
+func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var ptrA, ptrB atomic.Pointer[playerHarness]
+	var droppedFirstOffer atomic.Bool
+	forwardIce := func(target *atomic.Pointer[playerHarness], fromID int64, payload json.RawMessage, dropFirst bool) {
+		if dropFirst && droppedFirstOffer.CompareAndSwap(false, true) {
+			return
+		}
+		dst := target.Load()
+		if dst == nil {
+			return
+		}
+		dst.mu.Lock()
+		dst.iceQueue = append(dst.iceQueue, iceEnvelope{remoteID: fromID, payload: payload})
+		dst.mu.Unlock()
+	}
+
+	pA := startPlayerAdapter(t, ctx, kindJuice, 1, "Alpha", false, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrB, 1, payload, true)
+	})
+	ptrA.Store(pA)
+	pB := startPlayerAdapter(t, ctx, kindJar, 2, "Bravo", false, func(_ int64, payload json.RawMessage) {
+		forwardIce(&ptrA, 2, payload, false)
+	})
+	ptrB.Store(pB)
+
+	for _, p := range []*playerHarness{pA, pB} {
+		if _, err := p.rpc.Call("setLobbyInitMode", "normal"); err != nil {
+			t.Fatalf("%s setLobbyInitMode: %v", p.login, err)
+		}
+		g, err := StartFakeGame(ctx, p.gpgPort, p.uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.game = g
+		if err := p.game.WaitLobby(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := pA.rpc.Call("hostGame", "scmp_009"); err != nil {
+		t.Fatal(err)
+	}
+
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			for _, p := range []*playerHarness{pA, pB} {
+				p.mu.Lock()
+				q := p.iceQueue
+				p.iceQueue = nil
+				p.mu.Unlock()
+				for _, env := range q {
+					var payloadStr string
+					if len(env.payload) > 0 && env.payload[0] == '"' {
+						_ = json.Unmarshal(env.payload, &payloadStr)
+					} else {
+						payloadStr = string(env.payload)
+					}
+					_, _ = p.rpc.Call("iceMsg", env.remoteID, payloadStr)
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+
+	waitConnected := func(want bool, timeout time.Duration) {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			pA.mu.Lock()
+			a := pA.connected[pB.uid]
+			pA.mu.Unlock()
+			pB.mu.Lock()
+			b := pB.connected[pA.uid]
+			pB.mu.Unlock()
+			if a == want && b == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for connected=%v between juice and jar", want)
+	}
+
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatal(err)
+	}
+	// First offer from juice was dropped, so juice must re-offer after 4s and connect with jar.
+	waitConnected(true, 20*time.Second)
+
+	// Disconnect and reconnect the same pair.
+	if _, err := pA.rpc.Call("disconnectFromPeer", pB.uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pB.rpc.Call("disconnectFromPeer", pA.uid); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected(false, 5*time.Second)
+
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pB.rpc.Call("connectToPeer", pA.login, pA.uid, false); err != nil {
+		t.Fatal(err)
+	}
+	waitConnected(true, 20*time.Second)
+
+	_, _ = pA.rpc.Call("quit")
+	_, _ = pB.rpc.Call("quit")
+	cancel()
+	<-pumpDone
 }
