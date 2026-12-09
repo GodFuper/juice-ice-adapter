@@ -42,20 +42,23 @@ namespace native_ice::bridge
 
     std::uint16_t PickFreeUdpPort(const std::string& ip)
     {
-      for (std::uint16_t candidate = 20000; candidate < 21000; ++candidate) {
-        std::uint16_t port = candidate;
-        SocketHandle s = BindUdpLoopback(ip, port);
-        if (s != kInvalidSocket) {
-          CloseSocket(s);
-          return port;
-        }
-      }
       std::uint16_t ephemeral = 0;
       SocketHandle s = BindUdpLoopback(ip, ephemeral);
       if (s != kInvalidSocket) {
         CloseSocket(s);
+        if (ephemeral != 0) {
+          return ephemeral;
+        }
       }
-      return ephemeral;
+      for (std::uint16_t candidate = 20000; candidate < 21000; ++candidate) {
+        std::uint16_t port = candidate;
+        SocketHandle fallback = BindUdpLoopback(ip, port);
+        if (fallback != kInvalidSocket) {
+          CloseSocket(fallback);
+          return port;
+        }
+      }
+      return 0;
     }
 
     nlohmann::json GpgArgsToJson(const std::vector<GpgArg>& args)
