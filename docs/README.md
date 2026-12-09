@@ -17,6 +17,7 @@
 - [Force TURN relay connections](guides/force-relay.md) — restrict ICE connectivity to TURN relay candidates.
 - [E2E tests and telemetry](guides/e2e-and-telemetry.md) — run cross-compatibility, impairment, and real-game tests and export JSONL metrics.
 - [Duplicate-ms test plan](guides/duplicate-ms-test-plan.md) — evaluation plan for measuring `--duplicate-ms 20` effectiveness and TURN relay auto-skip.
+- [Optimization & improvement plan](guides/optimization-plan.md) — phased plan for event-loop efficiency, zero-allocation data plane, Windows UDP resilience, and relay setup latency.
 
 ## Reference
 
