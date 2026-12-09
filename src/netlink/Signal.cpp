@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <sstream>
+#include <string_view>
 
 namespace native_ice::netlink
 {
@@ -16,14 +18,59 @@ namespace native_ice::netlink
       return s;
     }
 
-    std::string SdpTypeToFafType(const std::string& sdpType)
+    bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b)
     {
-      const std::string lower = ToLowerAscii(sdpType);
-      if (lower == "host")  return "HOST_CANDIDATE";
-      if (lower == "srflx") return "SERVER_REFLEXIVE_CANDIDATE";
-      if (lower == "prflx") return "PEER_REFLEXIVE_CANDIDATE";
-      if (lower == "relay") return "RELAYED_CANDIDATE";
-      return sdpType;
+      if (a.size() != b.size()) {
+        return false;
+      }
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto ca = std::tolower(static_cast<unsigned char>(a[i]));
+        const auto cb = std::tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    std::string SdpTypeToFafType(std::string_view sdpType)
+    {
+      if (EqualsIgnoreCaseAscii(sdpType, "host"))  return "HOST_CANDIDATE";
+      if (EqualsIgnoreCaseAscii(sdpType, "srflx")) return "SERVER_REFLEXIVE_CANDIDATE";
+      if (EqualsIgnoreCaseAscii(sdpType, "prflx")) return "PEER_REFLEXIVE_CANDIDATE";
+      if (EqualsIgnoreCaseAscii(sdpType, "relay")) return "RELAYED_CANDIDATE";
+      return std::string(sdpType);
+    }
+
+    template <typename IntT>
+    bool ParseStrictInt(std::string_view token, IntT& out)
+    {
+      if (token.empty()) {
+        return false;
+      }
+      const char* begin = token.data();
+      const char* end = begin + token.size();
+      const auto [ptr, ec] = std::from_chars(begin, end, out);
+      return ec == std::errc{} && ptr == end;
+    }
+
+    std::string_view NextToken(std::string_view& rest)
+    {
+      while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+      }
+      if (rest.empty()) {
+        return {};
+      }
+      const std::size_t sep = rest.find_first_of(" \t");
+      if (sep == std::string_view::npos) {
+        std::string_view tok = rest;
+        rest = {};
+        return tok;
+      }
+      std::string_view tok = rest.substr(0, sep);
+      rest.remove_prefix(sep + 1);
+      return tok;
     }
 
     std::string FafTypeToSdpType(const std::string& fafType)
@@ -38,14 +85,6 @@ namespace native_ice::netlink
     bool IsRelayed(const Candidate& c)
     {
       return c.type == "RELAYED_CANDIDATE" || ToLowerAscii(c.type) == "relay";
-    }
-
-    std::string TrimCr(std::string line)
-    {
-      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
-        line.pop_back();
-      }
-      return line;
     }
 
     void ParseUrlIntoServer(
@@ -235,66 +274,74 @@ namespace native_ice::netlink
     msg.srcId = srcId;
     msg.destId = destId;
 
-    std::istringstream stream(sdp);
-    std::string line;
+    std::string_view remaining = sdp;
     int candIndex = 0;
 
-    while (std::getline(stream, line)) {
-      line = TrimCr(std::move(line));
-      if (line.rfind("a=ice-ufrag:", 0) == 0) {
-        msg.ufrag = line.substr(12);
-      } else if (line.rfind("a=ice-pwd:", 0) == 0) {
-        msg.password = line.substr(10);
-      } else if (line.rfind("a=candidate:", 0) == 0) {
-        const std::string body = line.substr(12);
-        std::istringstream ls(body);
-        std::string foundation, component, protocol, priorityStr, ip, portStr, typKw, sdpType;
-        if (!(ls >> foundation >> component >> protocol >> priorityStr >> ip >> portStr >> typKw >> sdpType)) {
-          continue;
-        }
-        if (typKw != "typ") {
+    while (!remaining.empty()) {
+      const std::size_t nlPos = remaining.find('\n');
+      std::string_view line = nlPos == std::string_view::npos
+        ? remaining
+        : remaining.substr(0, nlPos);
+      if (nlPos == std::string_view::npos) {
+        remaining = {};
+      } else {
+        remaining.remove_prefix(nlPos + 1);
+      }
+      while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+        line.remove_suffix(1);
+      }
+
+      if (line.starts_with("a=ice-ufrag:")) {
+        msg.ufrag.assign(line.substr(12));
+      } else if (line.starts_with("a=ice-pwd:")) {
+        msg.password.assign(line.substr(10));
+      } else if (line.starts_with("a=candidate:")) {
+        std::string_view body = line.substr(12);
+        const std::string_view foundation = NextToken(body);
+        const std::string_view component = NextToken(body);
+        const std::string_view protocol = NextToken(body);
+        const std::string_view priorityStr = NextToken(body);
+        const std::string_view ip = NextToken(body);
+        const std::string_view portStr = NextToken(body);
+        const std::string_view typKw = NextToken(body);
+        const std::string_view sdpType = NextToken(body);
+        if (foundation.empty() || component.empty() || protocol.empty() ||
+            priorityStr.empty() || ip.empty() || portStr.empty() ||
+            typKw != "typ" || sdpType.empty()) {
           continue;
         }
 
         Candidate c;
-        c.foundation = foundation;
-        c.protocol = ToLowerAscii(protocol);
-        try {
-          c.priority = std::stoll(priorityStr);
-          c.port = std::stoi(portStr);
-        } catch (...) {
+        if (!ParseStrictInt(priorityStr, c.priority) || !ParseStrictInt(portStr, c.port)) {
           continue;
         }
+        c.foundation.assign(foundation);
+        c.protocol = ToLowerAscii(std::string(protocol));
         c.type = SdpTypeToFafType(sdpType);
-        c.ip = ip;
+        c.ip.assign(ip);
         c.id = std::to_string(++candIndex);
 
-        std::string key;
-        while (ls >> key) {
+        while (true) {
+          const std::string_view key = NextToken(body);
+          if (key.empty()) {
+            break;
+          }
+          const std::string_view val = NextToken(body);
+          if (val.empty()) {
+            break;
+          }
           if (key == "raddr") {
-            std::string raddr;
-            if (ls >> raddr) {
-              c.relAddr = raddr;
-            }
+            c.relAddr = std::string(val);
           } else if (key == "rport") {
-            std::string rportStr;
-            if (ls >> rportStr) {
-              try {
-                c.relPort = std::stoi(rportStr);
-              } catch (...) {
-              }
+            int relPort = 0;
+            if (ParseStrictInt(val, relPort)) {
+              c.relPort = relPort;
             }
           } else if (key == "generation") {
-            std::string genStr;
-            if (ls >> genStr) {
-              try {
-                c.generation = std::stoi(genStr);
-              } catch (...) {
-              }
+            int gen = 0;
+            if (ParseStrictInt(val, gen)) {
+              c.generation = gen;
             }
-          } else {
-            std::string val;
-            ls >> val;
           }
         }
 

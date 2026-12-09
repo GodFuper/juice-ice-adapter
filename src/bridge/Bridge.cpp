@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <thread>
 
 #ifdef _WIN32
@@ -161,10 +162,33 @@ namespace native_ice::bridge
 
   void Logger::Write(const std::string& line)
   {
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &tt);
+#else
+    localtime_r(&tt, &tmBuf);
+#endif
+    char ts[32];
+    std::snprintf(
+      ts,
+      sizeof(ts),
+      "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+      tmBuf.tm_year + 1900,
+      tmBuf.tm_mon + 1,
+      tmBuf.tm_mday,
+      tmBuf.tm_hour,
+      tmBuf.tm_min,
+      tmBuf.tm_sec,
+      static_cast<int>(ms.count())
+    );
+
     std::lock_guard lock(mMutex);
-    std::fprintf(stderr, "[juice-ice] %s\n", line.c_str());
+    std::fprintf(stderr, "[%s] [juice-ice] %s\n", ts, line.c_str());
     if (mFile != nullptr) {
-      std::fprintf(mFile, "[juice-ice] %s\n", line.c_str());
+      std::fprintf(mFile, "[%s] [juice-ice] %s\n", ts, line.c_str());
       std::fflush(mFile);
     }
   }
@@ -184,6 +208,7 @@ namespace native_ice::bridge
       }
     }
     mPeers.clear();
+    mWakeup.Close();
     CloseSocket(mRpcClient);
     CloseSocket(mRpcListen);
     CloseSocket(mGpgClient);
@@ -216,6 +241,15 @@ namespace native_ice::bridge
       ? mOptions.lobbyPort
       : PickFreeUdpPort(mOptions.gameAddress);
 
+    if (!mWakeup.Open()) {
+      mLog.Write("Failed to open wakeup channel");
+      CloseSocket(mRpcListen);
+      CloseSocket(mGpgListen);
+      mActualRpcPort = 0;
+      mActualGpgnetPort = 0;
+      return false;
+    }
+
     mLog.Write(
       "Listening RPC=" + std::to_string(mActualRpcPort) +
       " GPGNet=" + std::to_string(mActualGpgnetPort) +
@@ -227,6 +261,7 @@ namespace native_ice::bridge
   void Bridge::RequestStop()
   {
     mQuit = true;
+    mWakeup.Signal();
   }
 
   int Bridge::Run()
@@ -239,48 +274,154 @@ namespace native_ice::bridge
     struct HighResTimerGuard
     {
       bool active = false;
-      HighResTimerGuard() : active(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+      explicit HighResTimerGuard(bool enable)
+        : active(enable && timeBeginPeriod(1) == TIMERR_NOERROR)
+      {
+      }
       ~HighResTimerGuard()
       {
         if (active) {
           timeEndPeriod(1);
         }
       }
-    } timerGuard;
+    } timerGuard(mOptions.duplicateMs > 0);
 #endif
 
-    while (!mQuit) {
-      std::vector<pollfd> fds;
-      fds.reserve(4 + mPeers.size());
+    auto queueRpcOutgoing = [&]() {
+      const auto lines = mRpc.DrainOutgoing();
+      for (const auto& line : lines) {
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
+        mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
+      }
+    };
 
-      auto addFd = [&](SocketHandle s, short events) {
+    while (!mQuit) {
+      mPollFds.clear();
+      mPollTags.clear();
+
+      auto addFd = [&](SocketHandle s, short events, PollTag::Kind kind, std::int64_t remoteId = 0) {
         if (s != kInvalidSocket) {
           pollfd p{};
           p.fd = s;
           p.events = events;
-          fds.push_back(p);
+          mPollFds.push_back(p);
+          mPollTags.push_back({kind, remoteId});
         }
       };
 
-      addFd(mRpcListen, POLLIN);
-      addFd(mRpcClient, static_cast<short>(POLLIN | (mRpcOut.empty() ? 0 : POLLOUT)));
-      addFd(mGpgListen, POLLIN);
-      addFd(mGpgClient, static_cast<short>(POLLIN | (mGpgOut.empty() ? 0 : POLLOUT)));
+      addFd(mWakeup.ReadHandle(), POLLIN, PollTag::Kind::Wakeup);
+      addFd(mRpcListen, POLLIN, PollTag::Kind::RpcListen);
+      addFd(mRpcClient, static_cast<short>(POLLIN | (mRpcOut.empty() ? 0 : POLLOUT)), PollTag::Kind::RpcClient);
+      addFd(mGpgListen, POLLIN, PollTag::Kind::GpgListen);
+      addFd(mGpgClient, static_cast<short>(POLLIN | (mGpgOut.empty() ? 0 : POLLOUT)), PollTag::Kind::GpgClient);
       for (const auto& [id, peer] : mPeers) {
         if (peer) {
-          addFd(peer->UdpSocket(), POLLIN);
+          addFd(peer->UdpSocket(), POLLIN, PollTag::Kind::PeerUdp, id);
         }
       }
 
-      if (!fds.empty()) {
+      int timeoutMs = 250;
+      const auto beforePoll = std::chrono::steady_clock::now();
+      for (const auto& [id, peer] : mPeers) {
+        if (!peer) {
+          continue;
+        }
+        if (const auto wakeup = peer->NextWakeup()) {
+          if (*wakeup <= beforePoll) {
+            timeoutMs = 0;
+            break;
+          }
+          const auto deltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            *wakeup - beforePoll + std::chrono::microseconds(999)
+          ).count();
+          if (deltaMs < timeoutMs) {
+            timeoutMs = static_cast<int>(deltaMs);
+          }
+        }
+      }
+
+      int ready = 0;
+      if (!mPollFds.empty()) {
 #ifdef _WIN32
-        WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), 2);
+        ready = WSAPoll(mPollFds.data(), static_cast<ULONG>(mPollFds.size()), timeoutMs);
 #else
-        poll(fds.data(), static_cast<nfds_t>(fds.size()), 2);
+        ready = poll(mPollFds.data(), static_cast<nfds_t>(mPollFds.size()), timeoutMs);
 #endif
       }
 
-      PollOnce();
+      if (ready > 0) {
+        bool rpcReplaced = false;
+        bool gpgReplaced = false;
+        for (std::size_t i = 0; i < mPollFds.size(); ++i) {
+          const short revents = mPollFds[i].revents;
+          if (revents == 0) {
+            continue;
+          }
+          const auto& tag = mPollTags[i];
+          switch (tag.kind) {
+            case PollTag::Kind::Wakeup:
+              if (revents & (POLLIN | POLLERR | POLLHUP)) {
+                mWakeup.Drain();
+              }
+              break;
+            case PollTag::Kind::RpcListen:
+              if (revents & POLLIN) {
+                rpcReplaced = AcceptRpc() || rpcReplaced;
+              }
+              break;
+            case PollTag::Kind::RpcClient:
+              if (rpcReplaced) {
+                break;
+              }
+              if (revents & (POLLIN | POLLERR | POLLHUP)) {
+                ReadRpc();
+              }
+              if ((revents & (POLLOUT | POLLERR | POLLHUP)) && mRpcClient != kInvalidSocket) {
+                FlushTcp(mRpcClient, mRpcOut);
+              }
+              break;
+            case PollTag::Kind::GpgListen:
+              if (revents & POLLIN) {
+                gpgReplaced = AcceptGpg() || gpgReplaced;
+              }
+              break;
+            case PollTag::Kind::GpgClient:
+              if (gpgReplaced) {
+                break;
+              }
+              if (revents & (POLLIN | POLLERR | POLLHUP)) {
+                ReadGpg();
+              }
+              if ((revents & (POLLOUT | POLLERR | POLLHUP)) && mGpgClient != kInvalidSocket) {
+                FlushTcp(mGpgClient, mGpgOut);
+              }
+              break;
+            case PollTag::Kind::PeerUdp:
+              if (revents & (POLLIN | POLLERR | POLLHUP)) {
+                auto it = mPeers.find(tag.remoteId);
+                if (it != mPeers.end() && it->second) {
+                  it->second->PollUdpToIce();
+                }
+              }
+              break;
+          }
+        }
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      for (auto& [id, peer] : mPeers) {
+        if (peer) {
+          peer->Tick(now);
+        }
+      }
+
+      queueRpcOutgoing();
+      if (!mRpcOut.empty()) {
+        FlushTcp(mRpcClient, mRpcOut);
+      }
+      if (!mGpgOut.empty()) {
+        FlushTcp(mGpgClient, mGpgOut);
+      }
     }
     return 0;
   }
@@ -317,14 +458,32 @@ namespace native_ice::bridge
     FlushTcp(mGpgClient, mGpgOut);
   }
 
-  void Bridge::AcceptRpc()
+  bool Bridge::IsInActiveMatch() const
+  {
+    return mGpgClient != kInvalidSocket && mGameState != "None" && mGameState != "Idle";
+  }
+
+  void Bridge::HandleRpcClientLost(const std::string& logReason)
+  {
+    CloseSocket(mRpcClient);
+    mRpc.OnClientDisconnected();
+    mRpcIn.clear();
+    mRpcOut.clear();
+    mLog.Write(logReason);
+    if (!IsInActiveMatch()) {
+      mLog.Write("Stopping adapter after RPC client disconnect outside active match");
+      RequestStop();
+    }
+  }
+
+  bool Bridge::AcceptRpc()
   {
     if (mRpcListen == kInvalidSocket) {
-      return;
+      return false;
     }
     SocketHandle client = accept(mRpcListen, nullptr, nullptr);
     if (client == kInvalidSocket) {
-      return;
+      return false;
     }
     SetNonBlocking(client);
     if (mRpcClient != kInvalidSocket) {
@@ -336,6 +495,7 @@ namespace native_ice::bridge
     mRpcClient = client;
     mRpc.OnClientConnected();
     mLog.Write("RPC client connected");
+    return true;
   }
 
   void Bridge::ReadRpc()
@@ -349,11 +509,7 @@ namespace native_ice::bridge
       const int n = recv(mRpcClient, buf, sizeof(buf), 0);
       if (n > 0) {
         if (mRpcIn.size() + static_cast<std::size_t>(n) > 1024 * 1024) {
-          CloseSocket(mRpcClient);
-          mRpc.OnClientDisconnected();
-          mRpcIn.clear();
-          mRpcOut.clear();
-          mLog.Write("RPC client exceeded input buffer limit, disconnected");
+          HandleRpcClientLost("RPC client exceeded input buffer limit, disconnected");
           return;
         }
         mRpcIn.append(buf, static_cast<std::size_t>(n));
@@ -366,10 +522,8 @@ namespace native_ice::bridge
       if (WouldBlock()) {
         break;
       }
-      CloseSocket(mRpcClient);
-      mRpc.OnClientDisconnected();
-      mRpcIn.clear();
-      mRpcOut.clear();
+      const int err = LastSocketError();
+      HandleRpcClientLost("RPC client recv failed, err=" + std::to_string(err) + ", disconnected");
       return;
     }
 
@@ -386,15 +540,36 @@ namespace native_ice::bridge
     }
 
     if (closed) {
-      CloseSocket(mRpcClient);
-      mRpc.OnClientDisconnected();
-      mRpcIn.clear();
-      mRpcOut.clear();
-      mLog.Write("RPC client disconnected");
+      HandleRpcClientLost("RPC client disconnected");
     }
   }
 
-  void Bridge::ResetGpgClient(bool notifyDisconnected)
+  void Bridge::ClosePeer(PeerSession& peer)
+  {
+    const std::int64_t remoteId = peer.RemoteId();
+    const bool wasConnected = peer.IsConnected();
+    const bool wasDisconnectedState = (peer.State() == netlink::IceState::Disconnected);
+    peer.Close();
+    if (wasConnected) {
+      mLog.Write("Peer " + std::to_string(remoteId) + " connected -> false");
+      mRpc.NotifyConnected(mOptions.id, remoteId, false);
+    }
+    if (!wasDisconnectedState) {
+      mRpc.NotifyIceConnectionStateChanged(mOptions.id, remoteId, "Disconnected");
+    }
+  }
+
+  void Bridge::CloseAllPeers()
+  {
+    for (auto& [id, peer] : mPeers) {
+      if (peer) {
+        ClosePeer(*peer);
+      }
+    }
+    mPeers.clear();
+  }
+
+  void Bridge::ResetGpgClient(bool notifyDisconnected, bool closePeers)
   {
     CloseSocket(mGpgClient);
     mGpgIn = GpgDecoder{};
@@ -402,25 +577,30 @@ namespace native_ice::bridge
     mGameInLobby = false;
     mGameState = "None";
     mPendingLobbyMessages.clear();
+    if (closePeers) {
+      CloseAllPeers();
+    }
     if (notifyDisconnected) {
       mRpc.NotifyConnectionStateChanged("Disconnected");
     }
   }
 
-  void Bridge::AcceptGpg()
+  bool Bridge::AcceptGpg()
   {
     if (mGpgListen == kInvalidSocket) {
-      return;
+      return false;
     }
     SocketHandle client = accept(mGpgListen, nullptr, nullptr);
     if (client == kInvalidSocket) {
-      return;
+      return false;
     }
     SetNonBlocking(client);
-    ResetGpgClient(false);
+    const bool wasConnected = (mGpgClient != kInvalidSocket);
+    ResetGpgClient(wasConnected, wasConnected);
     mGpgClient = client;
     mRpc.NotifyConnectionStateChanged("Connected");
     mLog.Write("GPGNet game client connected");
+    return true;
   }
 
   void Bridge::ReadGpg()
@@ -443,7 +623,9 @@ namespace native_ice::bridge
       if (WouldBlock()) {
         break;
       }
-      ResetGpgClient(true);
+      const int err = LastSocketError();
+      ResetGpgClient(true, true);
+      mLog.Write("GPGNet game client recv failed, err=" + std::to_string(err) + ", disconnected");
       return;
     }
 
@@ -454,7 +636,7 @@ namespace native_ice::bridge
     }
 
     if (invalid || closed) {
-      ResetGpgClient(true);
+      ResetGpgClient(true, true);
       mLog.Write(invalid ? "GPGNet game client sent invalid frame, disconnected" : "GPGNet game client disconnected");
     }
   }
@@ -525,12 +707,9 @@ namespace native_ice::bridge
       } else {
         outBuf.clear();
         if (sock == mRpcClient) {
-          CloseSocket(mRpcClient);
-          mRpc.OnClientDisconnected();
-          mRpcIn.clear();
-          mLog.Write("RPC client send failed, disconnected");
+          HandleRpcClientLost("RPC client send failed, disconnected");
         } else if (sock == mGpgClient) {
-          ResetGpgClient(true);
+          ResetGpgClient(true, true);
           mLog.Write("GPGNet client send failed, disconnected");
         } else {
           CloseSocket(sock);
@@ -544,7 +723,11 @@ namespace native_ice::bridge
   {
     auto it = mPeers.find(remoteId);
     if (it != mPeers.end() && it->second) {
-      return it->second.get();
+      if (it->second->IsConnected() && it->second->IsOfferer() == offerer) {
+        return it->second.get();
+      }
+      ClosePeer(*it->second);
+      mPeers.erase(it);
     }
 
     PeerSessionCallbacks cb;
@@ -552,10 +735,19 @@ namespace native_ice::bridge
       mRpc.NotifyIceMsg(mOptions.id, remoteId, netlink::SerializeCandidatesJson(msg));
     };
     cb.onIceStateChanged = [this, remoteId](netlink::IceState state) {
-      mRpc.NotifyIceConnectionStateChanged(mOptions.id, remoteId, netlink::IceStateName(state));
+      const char* stateName = netlink::IceStateName(state);
+      mLog.Write("Peer " + std::to_string(remoteId) + " IceState -> " + stateName);
+      mRpc.NotifyIceConnectionStateChanged(mOptions.id, remoteId, stateName);
     };
     cb.onConnectedChanged = [this, remoteId](bool connected) {
+      mLog.Write("Peer " + std::to_string(remoteId) + " connected -> " + (connected ? "true" : "false"));
       mRpc.NotifyConnected(mOptions.id, remoteId, connected);
+    };
+    cb.onWakeup = [this]() {
+      mWakeup.Signal();
+    };
+    cb.onLog = [this](const std::string& msg) {
+      mLog.Write(msg);
     };
 
     auto peer = std::make_unique<PeerSession>(
@@ -597,6 +789,12 @@ namespace native_ice::bridge
       if (peer == nullptr) {
         return;
       }
+      mLog.Write(
+        std::string(command) + " peer=" + std::to_string(id) +
+        " login=" + login +
+        " offerer=" + (offerer ? "true" : "false") +
+        " localUdpPort=" + std::to_string(peer->LocalUdpPort())
+      );
       const std::string addr = mOptions.gameAddress + ":" + std::to_string(peer->LocalUdpPort());
       GpgMessage msg;
       msg.command = command;
@@ -610,6 +808,7 @@ namespace native_ice::bridge
       connectPeer("ConnectToPeer", login, id, offerer);
     };
     cb.onDisconnectFromPeer = [this](std::int64_t id) {
+      mLog.Write("DisconnectFromPeer peer=" + std::to_string(id));
       GpgMessage msg;
       msg.command = "DisconnectFromPeer";
       msg.args = {static_cast<std::int32_t>(id)};
@@ -617,7 +816,7 @@ namespace native_ice::bridge
       auto it = mPeers.find(id);
       if (it != mPeers.end()) {
         if (it->second) {
-          it->second->Close();
+          ClosePeer(*it->second);
         }
         mPeers.erase(it);
       }
@@ -631,6 +830,26 @@ namespace native_ice::bridge
     };
     cb.onSetIceServers = [this](const nlohmann::json& servers) {
       mIceServers = netlink::ParseIceServersJson(servers);
+      std::size_t stunCount = 0;
+      std::size_t turnCount = 0;
+      std::string summary;
+      for (const auto& s : mIceServers) {
+        if (!s.stunHost.empty()) {
+          ++stunCount;
+          if (!summary.empty()) summary += ", ";
+          summary += "stun:" + s.stunHost + ":" + std::to_string(s.stunPort);
+        }
+        if (!s.turnHost.empty()) {
+          ++turnCount;
+          if (!summary.empty()) summary += ", ";
+          summary += "turn:" + s.turnHost + ":" + std::to_string(s.turnPort);
+        }
+      }
+      mLog.Write(
+        "setIceServers: total=" + std::to_string(mIceServers.size()) +
+        " (stun=" + std::to_string(stunCount) + ", turn=" + std::to_string(turnCount) + ")" +
+        (summary.empty() ? "" : " [" + summary + "]")
+      );
     };
     cb.onIceMsg = [this](std::int64_t remoteId, const nlohmann::json& payload) {
       const auto parsed = netlink::ParseCandidatesJson(payload);
@@ -654,6 +873,7 @@ namespace native_ice::bridge
       nlohmann::json relays = nlohmann::json::array();
       for (const auto& [id, peer] : mPeers) {
         if (!peer) continue;
+        const auto sel = peer->SelectedCandidates();
         relays.push_back({
           {"remote_player_id", peer->RemoteId()},
           {"remote_player_login", peer->RemoteLogin()},
@@ -661,7 +881,11 @@ namespace native_ice::bridge
           {"ice", {
             {"state", netlink::IceStateName(peer->State())},
             {"connected", peer->IsConnected()},
-            {"offerer", peer->IsOfferer()}
+            {"offerer", peer->IsOfferer()},
+            {"loc_cand_addr", sel.localAddress},
+            {"loc_cand_type", sel.localType},
+            {"rem_cand_addr", sel.remoteAddress},
+            {"rem_cand_type", sel.remoteType}
           }}
         });
       }

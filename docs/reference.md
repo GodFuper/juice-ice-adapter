@@ -176,7 +176,7 @@ Encodes and sends an arbitrary [GPGNet](learn.md#gpgnet) message (`header` and o
 {"jsonrpc":"2.0","id":1,"method":"status","params":[]}
 ```
 
-Returns a JSON object describing the [Bridge](learn.md#bridge) state (`id`, `login`, `lobby_port`, `ice_servers_count`, `gpgnet`, and `relays`).
+Returns a JSON-encoded string describing the [Bridge](learn.md#bridge) state (`lobby_port`, `ice_servers_size`, `gpgnet`, and `relays`, including `loc_cand_addr`, `loc_cand_type`, `rem_cand_addr`, and `rem_cand_type` per relay).
 
 ## JSON-RPC notifications
 
@@ -201,10 +201,10 @@ Emitted when the [Bridge](learn.md#bridge) receives a [GPGNet](learn.md#gpgnet) 
 ### onIceMsg
 
 ```json
-{"jsonrpc":"2.0","method":"onIceMsg","params":[1001, 1002, {...}]}
+{"jsonrpc":"2.0","method":"onIceMsg","params":[1001, 1002, "{\"srcId\":1001,...}"]}
 ```
 
-Emitted when a [Peer Session](learn.md#peer-session) finishes gathering local ICE candidates during [Signalling](learn.md#signalling).
+Emitted when a [Peer Session](learn.md#peer-session) finishes gathering local ICE candidates during [Signalling](learn.md#signalling), serialized as a JSON-encoded string.
 
 ### onIceConnectionStateChanged
 
@@ -289,7 +289,7 @@ namespace native_ice::bridge {
 }
 ```
 
-Main coordinator owning TCP listeners and all [`PeerSession`](#peersession) instances. `Listen()` binds TCP ports and selects the **Lobby Port**; `Run()` loops `PollOnce()` until `RequestStop()`. See [Bridge](learn.md#bridge).
+Main coordinator owning TCP listeners and all [`PeerSession`](#peersession) instances. `Listen()` binds TCP ports and selects the **Lobby Port**; `Run()` drives an event-driven `poll`/`WSAPoll` loop with a wakeup channel and dynamic timeout until `RequestStop()`, while `PollOnce()` runs a single synchronous pass for tests. See [Bridge](learn.md#bridge).
 
 ### RpcCallbacks
 
@@ -389,6 +389,8 @@ namespace native_ice::bridge {
     std::function<void(const netlink::CandidatesMessage& msg)> onLocalCandidates;
     std::function<void(netlink::IceState state)> onIceStateChanged;
     std::function<void(bool connected)> onConnectedChanged;
+    std::function<void()> onWakeup;
+    std::function<void(const std::string&)> onLog;
   };
 }
 ```
@@ -418,9 +420,15 @@ namespace native_ice::bridge {
     void OnRemoteIceMsg(const netlink::CandidatesMessage& msg);
     void Tick(std::chrono::steady_clock::time_point now);
     void PollUdpToIce();
+    std::optional<std::chrono::steady_clock::time_point> NextWakeup() const;
     std::uint16_t LocalUdpPort() const;
     SocketHandle UdpSocket() const;
     bool IsConnected() const;
+    netlink::IceState State() const;
+    std::int64_t RemoteId() const;
+    const std::string& RemoteLogin() const;
+    bool IsOfferer() const;
+    void Close();
   };
 }
 ```
@@ -431,7 +439,7 @@ Pairs a local UDP loopback socket (`LocalUdpPort()`) with an [`IceAgent`](#iceag
 
 ```cpp
 namespace native_ice::bridge {
-  std::vector<std::uint8_t> EncodeEchoPacket(std::uint64_t timestampMs);
+  std::array<std::uint8_t, 9> EncodeEchoPacket(std::uint64_t timestampMs);
 }
 ```
 
@@ -469,10 +477,11 @@ Lifecycle states reported by [`IceAgent`](#iceagent). See [Peer Session](learn.m
 ```cpp
 namespace native_ice::netlink {
   const char* IceStateName(IceState state);
+  void SetIceLogCallback(std::function<void(const std::string&)> cb);
 }
 ```
 
-Maps [`IceState`](#icestate) values to uppercase strings (`"NEW"`, `"CHECKING"`, `"CONNECTED"`, `"COMPLETED"`, `"FAILED"`, `"DISCONNECTED"`). See [Peer Session](learn.md#peer-session).
+Maps [`IceState`](#icestate) values to title-case strings (`"New"`, `"Checking"`, `"Connected"`, `"Completed"`, `"Failed"`, `"Disconnected"`), and registers an optional `libjuice` log callback (`JUICE_LOG_LEVEL_WARN`). See [Peer Session](learn.md#peer-session).
 
 ### IceServerConfig
 
@@ -486,10 +495,18 @@ namespace native_ice::netlink {
     std::string turnUsername;
     std::string turnPassword;
   };
+
+  struct SelectedIceEndpoints {
+    std::string stunHost;
+    std::uint16_t stunPort = 3478;
+    std::vector<IceServerConfig> turnServers;
+  };
+
+  SelectedIceEndpoints SelectIceEndpoints(const std::vector<IceServerConfig>& servers, bool forceRelay);
 }
 ```
 
-STUN/TURN server configuration passed to [`IceAgent::Start`](#iceagent). See [Signalling](learn.md#signalling).
+STUN/TURN server configuration passed to [`IceAgent::Start`](#iceagent). `SelectIceEndpoints()` omits STUN when `forceRelay` is `true` and TURN servers are present, and falls back to the first TURN server as STUN when `forceRelay` is `false` and no explicit STUN is given. See [Signalling](learn.md#signalling).
 
 ### IceAgentCallbacks
 
@@ -513,10 +530,11 @@ namespace native_ice::netlink {
   public:
     IceAgent(std::string bindAddress, IceAgentCallbacks callbacks);
     ~IceAgent();
-    bool Start(const std::vector<IceServerConfig>& servers);
+    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false);
     bool SetRemoteDescription(const std::string& sdp);
     void SetRemoteGatheringDone();
     std::string LocalDescription() const;
+    bool IsUsingRelay() const;
     bool Send(const std::uint8_t* data, std::size_t size);
     void Close();
   };
@@ -616,3 +634,13 @@ namespace native_ice::netlink {
 ```
 
 Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. See [Signalling](learn.md#signalling).
+
+
+## Java ICE Adapter compatibility
+
+Wire and lifecycle rules required for drop-in parity with `faf-ice-adapter.jar` and `downlords-faf-client`:
+
+- **JSON-string payloads:** `status` (`result`) and `onIceMsg` (`params[2]`) are serialized as JSON-encoded strings on the wire; `iceMsg` (`params[1]`) accepts both a JSON object and a JSON-encoded string.
+- **Candidate telemetry in `status`:** Each entry in `relays[].ice` reports `loc_cand_addr`, `loc_cand_type`, `rem_cand_addr`, and `rem_cand_type` (`host`, `srflx`, `prflx`, `relay`, or `""` before selection).
+- **Peer & GPGNet lifecycle:** Disconnecting or replacing an active GPGNet client closes all peers and emits `onConnected(localId, remoteId, false)` and `onIceConnectionStateChanged(..., "Disconnected")`. Disconnecting a peer via `disconnectFromPeer` emits the same down notifications when applicable.
+- **RPC disconnect:** Closing or failing the RPC client stops the adapter unless a GPGNet game is in an active match (`mGpgClient != kInvalidSocket` and `GameState` is neither `"None"` nor `"Idle"`).

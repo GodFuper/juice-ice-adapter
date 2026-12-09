@@ -116,6 +116,10 @@ func TestCliLogDirStatusAndQuit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var statusStr string
+	if err := json.Unmarshal(resp.Result, &statusStr); err != nil {
+		t.Fatal(err)
+	}
 	var st struct {
 		Version string `json:"version"`
 		Options struct {
@@ -123,7 +127,7 @@ func TestCliLogDirStatusAndQuit(t *testing.T) {
 			PlayerLogin string `json:"player_login"`
 		} `json:"options"`
 	}
-	if err := json.Unmarshal(resp.Result, &st); err != nil {
+	if err := json.Unmarshal([]byte(statusStr), &st); err != nil {
 		t.Fatal(err)
 	}
 	if st.Version != "juice-ice-adapter" {

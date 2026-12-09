@@ -102,7 +102,9 @@ TEST(RpcProtocolTests, DispatchesAllMethodsAndFormatsResponses)
 
   const auto statusResp = nlohmann::json::parse(out[7]);
   EXPECT_EQ(statusResp["id"], 8);
-  EXPECT_EQ(statusResp["result"]["version"], "juice-ice-adapter");
+  ASSERT_TRUE(statusResp["result"].is_string());
+  const auto statusObj = nlohmann::json::parse(statusResp["result"].get<std::string>());
+  EXPECT_EQ(statusObj["version"], "juice-ice-adapter");
 
   const auto errResp = nlohmann::json::parse(out[9]);
   EXPECT_EQ(errResp["id"], 10);
@@ -128,6 +130,14 @@ TEST(RpcProtocolTests, AcceptsIceMsgAsObjectOrJsonString)
   EXPECT_EQ(received[0].second["ufrag"], "u1");
   EXPECT_EQ(received[1].first, 56);
   EXPECT_EQ(received[1].second["ufrag"], "u2");
+
+  rpc.NotifyIceMsg(1, 55, nlohmann::json{{"srcId", 1}, {"destId", 55}, {"ufrag", "u3"}, {"candidates", nlohmann::json::array()}});
+  const auto iceOut = rpc.DrainOutgoing();
+  ASSERT_EQ(iceOut.size(), 3u);
+  const auto iceNotify = nlohmann::json::parse(iceOut[2]);
+  EXPECT_EQ(iceNotify["method"], "onIceMsg");
+  ASSERT_TRUE(iceNotify["params"][2].is_string());
+  EXPECT_EQ(nlohmann::json::parse(iceNotify["params"][2].get<std::string>())["ufrag"], "u3");
 }
 
 TEST(RpcProtocolTests, RejectsMalformedRequestsAndHandlesReconnectQueue)

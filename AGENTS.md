@@ -15,6 +15,6 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 ### User docs & verification
 
 - Run `scripts/verify.ps1` (supports `-SkipE2E` and `-SkipDocs`); see `docs/guides/e2e-and-telemetry.md` for e2e options.
-- When changing CLI flags, JSON-RPC methods, or public headers in `native_ice_core`, update `docs/reference.md`.
+- When changing CLI flags, JSON-RPC methods, peer/GPGNet lifecycle, or public headers in `native_ice_core`, update `docs/reference.md` (and check `#java-ice-adapter-compatibility`).
 - When changing headings or adding/renaming pages in `docs/` (tracked in `docs/urls.txt`), run `scripts/check-docs.py --update-urls` (and link new pages in `docs/README.md`).
 - After pushing multi-threaded C++ changes, check that the CI `linux-tsan` job passes.

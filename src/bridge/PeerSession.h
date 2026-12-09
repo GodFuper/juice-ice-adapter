@@ -4,14 +4,15 @@
 #include "netlink/IceAgent.h"
 #include "netlink/Signal.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,9 +23,11 @@ namespace native_ice::bridge
     std::function<void(const netlink::CandidatesMessage& msg)> onLocalCandidates;
     std::function<void(netlink::IceState state)> onIceStateChanged;
     std::function<void(bool connected)> onConnectedChanged;
+    std::function<void()> onWakeup;
+    std::function<void(const std::string&)> onLog;
   };
 
-  std::vector<std::uint8_t> EncodeEchoPacket(std::uint64_t timestampMs);
+  std::array<std::uint8_t, 9> EncodeEchoPacket(std::uint64_t timestampMs);
   bool IsEchoPacket(const std::uint8_t* data, std::size_t size);
 
   class PeerSession
@@ -51,11 +54,13 @@ namespace native_ice::bridge
     void OnRemoteIceMsg(const netlink::CandidatesMessage& msg);
     void Tick(std::chrono::steady_clock::time_point now);
     void PollUdpToIce();
+    std::optional<std::chrono::steady_clock::time_point> NextWakeup() const;
 
     std::uint16_t LocalUdpPort() const { return mLocalUdpPort; }
     SocketHandle UdpSocket() const { return mUdp; }
     bool IsConnected() const { return mConnected; }
     netlink::IceState State() const { return mState; }
+    netlink::SelectedCandidatePair SelectedCandidates() const;
     std::int64_t RemoteId() const { return mRemoteId; }
     const std::string& RemoteLogin() const { return mRemoteLogin; }
     bool IsOfferer() const { return mOfferer; }
@@ -63,9 +68,11 @@ namespace native_ice::bridge
 
   private:
     bool CreateAndStartAgent();
-    void RestartAgent(std::chrono::steady_clock::time_point now);
+    void RestartAgent(std::chrono::steady_clock::time_point now, const char* reason);
     void OnIceData(const std::uint8_t* data, std::size_t size);
     std::shared_ptr<netlink::IceAgent> GetAgent() const;
+    void ClearPendingDuplicates();
+    void Log(const std::string& message) const;
 
     std::int64_t mLocalId = 0;
     std::int64_t mRemoteId = 0;
@@ -96,11 +103,20 @@ namespace native_ice::bridge
     int mDuplicateMs = -1;
     struct PendingDuplicate
     {
-      std::chrono::steady_clock::time_point sendAt;
+      std::chrono::steady_clock::time_point sendAt{};
       std::vector<std::uint8_t> pkt;
     };
-    std::deque<PendingDuplicate> mPendingDuplicates;
+    static constexpr std::size_t kMaxPendingDuplicates = 256;
+    std::array<PendingDuplicate, kMaxPendingDuplicates> mPendingDuplicates;
+    std::size_t mDupHead = 0;
+    std::size_t mDupTail = 0;
+    std::size_t mDupCount = 0;
+    std::array<std::uint8_t, 65536> mRecvBuf;
     std::string mRemoteUfrag;
+    bool mHasLocalOffer = false;
+    bool mAwaitingRestartAnswer = false;
+    std::optional<netlink::CandidatesMessage> mDeferredRemoteMsg;
+    std::chrono::steady_clock::time_point mLastOfferSent{};
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};
     std::chrono::steady_clock::time_point mLastRestart{};

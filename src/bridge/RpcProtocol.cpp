@@ -196,7 +196,7 @@ namespace native_ice::bridge
       QueueResult(id, nullptr);
     } else if (method == "status") {
       const nlohmann::json result = cb.onStatus ? cb.onStatus() : nlohmann::json::object();
-      QueueResult(id, result);
+      QueueResult(id, result.dump(-1, ' ', true));
     } else {
       QueueError(id, -32601, "Method not found: " + method);
     }
@@ -244,7 +244,10 @@ namespace native_ice::bridge
     const nlohmann::json& candidatesMsg
   )
   {
-    Notify("onIceMsg", nlohmann::json::array({localId, remoteId, candidatesMsg}));
+    const nlohmann::json payload = candidatesMsg.is_string()
+      ? candidatesMsg
+      : nlohmann::json(candidatesMsg.dump(-1, ' ', true));
+    Notify("onIceMsg", nlohmann::json::array({localId, remoteId, payload}));
   }
 
   void RpcProtocol::NotifyIceConnectionStateChanged(

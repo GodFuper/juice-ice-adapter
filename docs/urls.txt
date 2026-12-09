@@ -66,6 +66,7 @@ reference.md#iceserverconfig
 reference.md#icestate
 reference.md#icestatename
 reference.md#isechopacket
+reference.md#java-ice-adapter-compatibility
 reference.md#joingame
 reference.md#json-rpc-methods
 reference.md#json-rpc-notifications

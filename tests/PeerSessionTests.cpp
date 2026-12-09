@@ -669,3 +669,177 @@ TEST(PeerSessionTests, DuplicateMsCapsQueueAt256)
   EXPECT_GE(delivered, 260);
   EXPECT_LE(delivered, 516);
 }
+
+
+TEST(PeerSessionTests, OffererReoffersOnHandshakeTimeoutAndConvergesWithoutPingPongOnUfragChange)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::vector<CandidatesMessage> offersA;
+  std::vector<CandidatesMessage> answersB;
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { offersA.push_back(msg); };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { answersB.push_back(msg); };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  PeerSession answerer(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB);
+  ASSERT_TRUE(offerer.Start({}));
+  ASSERT_TRUE(answerer.Start({}));
+
+  // Gather initial offer from A, but drop it (do not deliver to B).
+  const auto gatherDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < gatherDeadline && (offersA.empty() || answersB.empty())) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer.Tick(now);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(offersA.size(), 1u);
+  ASSERT_EQ(answersB.size(), 1u);
+
+  // Advance simulated clock past the 4s handshake timeout -> offerer must re-offer.
+  const auto afterTimeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  offerer.Tick(afterTimeout);
+  const auto reofferDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < reofferDeadline && offersA.size() < 2) {
+    offerer.Tick(afterTimeout);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(offersA.size(), 2u);
+
+  // Deliver offer 2 and answer 1, then simulate answerer restarting (new ufrag) -> must converge cleanly.
+  answerer.OnRemoteIceMsg(offersA[1]);
+  offerer.OnRemoteIceMsg(answersB[0]);
+
+  CandidatesMessage restartedAnswer = answersB[0];
+  restartedAnswer.ufrag = "restarted-ufrag-2";
+  offerer.OnRemoteIceMsg(restartedAnswer);
+
+  const auto thirdOfferDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < thirdOfferDeadline && offersA.size() < 3) {
+    offerer.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(offersA.size(), 3u);
+
+  // Answerer receives offer 3, restarts once, sends its new answer; offerer must NOT restart again.
+  answerer.OnRemoteIceMsg(offersA[2]);
+  const auto secondAnswerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < secondAnswerDeadline && answersB.size() < 2) {
+    answerer.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(answersB.size(), 2u);
+
+  offerer.OnRemoteIceMsg(answersB[1]);
+  const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < settleDeadline) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer.Tick(now);
+    if (offerer.IsConnected() && answerer.IsConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(offerer.IsConnected());
+  EXPECT_TRUE(answerer.IsConnected());
+  EXPECT_EQ(offersA.size(), 3u);
+
+  offerer.Close();
+  answerer.Close();
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}
+
+TEST(PeerSessionTests, OffererConnectsImmediatelyWhenBrandNewAnswererSendsNewUfrag)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::vector<CandidatesMessage> offersA;
+  std::vector<CandidatesMessage> answersB1;
+  std::vector<CandidatesMessage> answersB2;
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { offersA.push_back(msg); };
+  PeerSessionCallbacks cbB1;
+  cbB1.onLocalCandidates = [&](const CandidatesMessage& msg) { answersB1.push_back(msg); };
+  PeerSessionCallbacks cbB2;
+  cbB2.onLocalCandidates = [&](const CandidatesMessage& msg) { answersB2.push_back(msg); };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  PeerSession answerer1(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB1);
+  ASSERT_TRUE(offerer.Start({}));
+  ASSERT_TRUE(answerer1.Start({}));
+
+  const auto initDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < initDeadline && (offersA.empty() || answersB1.empty())) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer1.Tick(now);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(offersA.size(), 1u);
+  ASSERT_EQ(answersB1.size(), 1u);
+  offerer.OnRemoteIceMsg(answersB1[0]);
+  answerer1.OnRemoteIceMsg(offersA[0]);
+
+  const auto conn1Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < conn1Deadline && !(offerer.IsConnected() && answerer1.IsConnected())) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer1.Tick(now);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(offerer.IsConnected());
+  answerer1.Close();
+
+  // Brand new answerer starts from scratch and sends its offer (no prior ufrag).
+  PeerSession answerer2(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB2);
+  ASSERT_TRUE(answerer2.Start({}));
+  const auto gather2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < gather2Deadline && answersB2.empty()) {
+    answerer2.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(answersB2.size(), 1u);
+
+  offerer.OnRemoteIceMsg(answersB2[0]);
+  const auto reofferDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < reofferDeadline && offersA.size() < 2) {
+    offerer.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(offersA.size(), 2u);
+  answerer2.OnRemoteIceMsg(offersA[1]);
+
+  // Must connect well under the 4s handshake timeout.
+  const auto conn2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < conn2Deadline && !(offerer.IsConnected() && answerer2.IsConnected())) {
+    const auto now = std::chrono::steady_clock::now();
+    offerer.Tick(now);
+    answerer2.Tick(now);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(offerer.IsConnected());
+  EXPECT_TRUE(answerer2.IsConnected());
+
+  offerer.Close();
+  answerer2.Close();
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}

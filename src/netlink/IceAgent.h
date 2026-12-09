@@ -22,6 +22,7 @@ namespace native_ice::netlink
   };
 
   const char* IceStateName(IceState state);
+  void SetIceLogCallback(std::function<void(const std::string&)> cb);
 
   struct IceServerConfig
   {
@@ -32,6 +33,23 @@ namespace native_ice::netlink
     std::string turnUsername;
     std::string turnPassword;
   };
+
+  struct SelectedIceEndpoints
+  {
+    std::string stunHost;
+    std::uint16_t stunPort = 3478;
+    std::vector<IceServerConfig> turnServers;
+  };
+
+  struct SelectedCandidatePair
+  {
+    std::string localAddress;
+    std::string localType;
+    std::string remoteAddress;
+    std::string remoteType;
+  };
+
+  SelectedIceEndpoints SelectIceEndpoints(const std::vector<IceServerConfig>& servers, bool forceRelay);
 
   struct IceAgentCallbacks
   {
@@ -50,11 +68,12 @@ namespace native_ice::netlink
     IceAgent(const IceAgent&) = delete;
     IceAgent& operator=(const IceAgent&) = delete;
 
-    bool Start(const std::vector<IceServerConfig>& servers);
+    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false);
     bool SetRemoteDescription(const std::string& sdp);
     void SetRemoteGatheringDone();
 
     std::string LocalDescription() const;
+    SelectedCandidatePair SelectedCandidates() const;
     bool IsUsingRelay() const;
     bool Send(const std::uint8_t* data, std::size_t size);
     void Close();

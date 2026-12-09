@@ -15,6 +15,20 @@ int main(int argc, char** argv)
   }
 
   Logger log(options.logPath);
+  struct IceLogGuard
+  {
+    explicit IceLogGuard(Logger& logger)
+    {
+      native_ice::netlink::SetIceLogCallback([&logger](const std::string& msg) {
+        logger.Write(msg);
+      });
+    }
+    ~IceLogGuard()
+    {
+      native_ice::netlink::SetIceLogCallback(nullptr);
+    }
+  } iceLogGuard(log);
+
   if (!SocketsInit()) {
     log.Write("Socket initialization failed");
     return 1;

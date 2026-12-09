@@ -39,9 +39,22 @@ func startRealGameProcess(
 		"/color", fmt.Sprintf("%d", color),
 		"/mean", "1500",
 		"/deviation", "500",
-		"/windowed", "800", "600",
+		"/nomovie",
+		"/nobugreport",
 		"/nosound",
+		"/RunWithTheWind",
 		"/log", logPath,
+	}
+	if prefs := os.Getenv("FAF_GAME_PREFS"); prefs != "" {
+		args = append(args, "/prefs", prefs)
+	}
+	if size := os.Getenv("FAF_GAME_SIZE"); size != "" {
+		parts := strings.Fields(size)
+		if len(parts) == 2 {
+			args = append(args, "/size", parts[0], parts[1])
+		}
+	} else {
+		args = append(args, "/windowed", "800", "600")
 	}
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = filepath.Dir(exe)
@@ -405,7 +418,13 @@ func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
 				pair.st.iceQueue = nil
 				pair.st.mu.Unlock()
 				for _, env := range q {
-					_, _ = pair.p.rpc.Call("iceMsg", env.remoteID, string(env.payload))
+					var payloadStr string
+					if len(env.payload) > 0 && env.payload[0] == '"' {
+						_ = json.Unmarshal(env.payload, &payloadStr)
+					} else {
+						payloadStr = string(env.payload)
+					}
+					_, _ = pair.p.rpc.Call("iceMsg", env.remoteID, payloadStr)
 				}
 			}
 			time.Sleep(50 * time.Millisecond)

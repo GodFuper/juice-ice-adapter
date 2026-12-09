@@ -132,11 +132,61 @@ TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)
   const std::string badCandSdp =
     "a=ice-ufrag:u1\r\n"
     "a=ice-pwd:p1\r\n"
-    "a=candidate:malformed\r\n";
+    "a=candidate:malformed\r\n"
+    "a=candidate:1 1 UDP 123abc 192.168.1.10 50001 typ host\r\n"
+    "a=candidate:2 1 UDP 100 192.168.1.10 5000x typ host\r\n"
+    "a=candidate:3 1 UDP 100 192.168.1.10 50002 typ srflx raddr 192.168.1.10 rport 5001y\r\n";
   const auto parsed = ParseLocalSdp(1, 2, badCandSdp, false);
   ASSERT_TRUE(parsed.has_value());
-  EXPECT_TRUE(parsed->candidates.empty());
+  ASSERT_EQ(parsed->candidates.size(), 1u);
+  EXPECT_EQ(parsed->candidates[0].port, 50002);
+  EXPECT_EQ(parsed->candidates[0].relPort, 0);
 
   EXPECT_TRUE(ParseIceServersJson(nlohmann::json::object()).empty());
   EXPECT_TRUE(ParseIceServersJson(nlohmann::json::parse(R"([{"urls":["invalid://host"]}])")).empty());
+}
+
+TEST(SignalTests, SelectIceEndpointsHandlesForceRelayAndTurnFallback)
+{
+  const IceServerConfig stun1{"stun1.example.com", 3478, "", 3478, "", ""};
+  const IceServerConfig stun2{"stun2.example.com", 3479, "", 3478, "", ""};
+  const IceServerConfig turn1{"", 3478, "turn1.example.com", 5349, "u", "p"};
+
+  // Explicit STUN + TURN, forceRelay=false: uses first STUN + TURN
+  {
+    const auto sel = SelectIceEndpoints({stun1, stun2, turn1}, false);
+    EXPECT_EQ(sel.stunHost, "stun1.example.com");
+    EXPECT_EQ(sel.stunPort, 3478);
+    ASSERT_EQ(sel.turnServers.size(), 1u);
+    EXPECT_EQ(sel.turnServers[0].turnHost, "turn1.example.com");
+  }
+
+  // Explicit STUN + TURN, forceRelay=true: drops STUN, keeps TURN
+  {
+    const auto sel = SelectIceEndpoints({stun1, turn1}, true);
+    EXPECT_TRUE(sel.stunHost.empty());
+    ASSERT_EQ(sel.turnServers.size(), 1u);
+  }
+
+  // TURN-only, forceRelay=false: falls back to first TURN host/port for STUN
+  {
+    const auto sel = SelectIceEndpoints({turn1}, false);
+    EXPECT_EQ(sel.stunHost, "turn1.example.com");
+    EXPECT_EQ(sel.stunPort, 5349);
+    ASSERT_EQ(sel.turnServers.size(), 1u);
+  }
+
+  // TURN-only, forceRelay=true: no STUN fallback
+  {
+    const auto sel = SelectIceEndpoints({turn1}, true);
+    EXPECT_TRUE(sel.stunHost.empty());
+    ASSERT_EQ(sel.turnServers.size(), 1u);
+  }
+
+  // STUN-only, forceRelay=true: keeps STUN when no TURN is present
+  {
+    const auto sel = SelectIceEndpoints({stun1}, true);
+    EXPECT_EQ(sel.stunHost, "stun1.example.com");
+    EXPECT_TRUE(sel.turnServers.empty());
+  }
 }

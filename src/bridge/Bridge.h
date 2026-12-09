@@ -62,12 +62,16 @@ namespace native_ice::bridge
     std::uint16_t GpgnetPort() const { return mActualGpgnetPort; }
 
   private:
-    void AcceptRpc();
+    bool AcceptRpc();
     void ReadRpc();
-    void AcceptGpg();
+    bool AcceptGpg();
     void ReadGpg();
+    bool IsInActiveMatch() const;
+    void HandleRpcClientLost(const std::string& logReason);
     void HandleGpgMessage(const GpgMessage& msg);
-    void ResetGpgClient(bool notifyDisconnected);
+    void ResetGpgClient(bool notifyDisconnected, bool closePeers);
+    void ClosePeer(PeerSession& peer);
+    void CloseAllPeers();
     void SendGpgMessage(const GpgMessage& msg);
     void QueueOrSendLobbyMessage(const GpgMessage& msg);
     void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);
@@ -101,7 +105,25 @@ namespace native_ice::bridge
     std::vector<GpgMessage> mPendingLobbyMessages;
     std::vector<netlink::IceServerConfig> mIceServers;
 
+    struct PollTag
+    {
+      enum class Kind
+      {
+        Wakeup,
+        RpcListen,
+        RpcClient,
+        GpgListen,
+        GpgClient,
+        PeerUdp
+      };
+      Kind kind = Kind::Wakeup;
+      std::int64_t remoteId = 0;
+    };
+
     std::map<std::int64_t, std::unique_ptr<PeerSession>> mPeers;
+    WakeupChannel mWakeup;
+    std::vector<pollfd> mPollFds;
+    std::vector<PollTag> mPollTags;
     std::atomic<bool> mQuit{false};
   };
 } // namespace native_ice::bridge

@@ -3,6 +3,7 @@
 #include <juice/juice.h>
 
 #include <cstring>
+#include <sstream>
 #include <utility>
 
 namespace native_ice::netlink
@@ -42,7 +43,55 @@ namespace native_ice::netlink
         self->DispatchRecv(data, size);
       }
     }
+
+    std::mutex gLogMutex;
+    std::function<void(const std::string&)> gLogCallback;
+
+    const char* JuiceLogLevelName(juice_log_level_t level)
+    {
+      switch (level) {
+        case JUICE_LOG_LEVEL_VERBOSE: return "VERBOSE";
+        case JUICE_LOG_LEVEL_DEBUG:   return "DEBUG";
+        case JUICE_LOG_LEVEL_INFO:    return "INFO";
+        case JUICE_LOG_LEVEL_WARN:    return "WARN";
+        case JUICE_LOG_LEVEL_ERROR:   return "ERROR";
+        case JUICE_LOG_LEVEL_FATAL:   return "FATAL";
+        case JUICE_LOG_LEVEL_NONE:    return "NONE";
+      }
+      return "UNKNOWN";
+    }
+
+    void OnJuiceLog(juice_log_level_t level, const char* message)
+    {
+      std::function<void(const std::string&)> cb;
+      {
+        std::lock_guard lock(gLogMutex);
+        cb = gLogCallback;
+      }
+      if (cb && message != nullptr) {
+        std::string text(message);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+          text.pop_back();
+        }
+        cb(std::string("libjuice [") + JuiceLogLevelName(level) + "] " + text);
+      }
+    }
   } // namespace
+
+  void SetIceLogCallback(std::function<void(const std::string&)> cb)
+  {
+    const bool hasCb = static_cast<bool>(cb);
+    {
+      std::lock_guard lock(gLogMutex);
+      gLogCallback = std::move(cb);
+    }
+    if (hasCb) {
+      juice_set_log_level(JUICE_LOG_LEVEL_WARN);
+      juice_set_log_handler(&OnJuiceLog);
+    } else {
+      juice_set_log_handler(nullptr);
+    }
+  }
 
   const char* IceStateName(IceState state)
   {
@@ -71,7 +120,30 @@ namespace native_ice::netlink
     Close();
   }
 
-  bool IceAgent::Start(const std::vector<IceServerConfig>& servers)
+  SelectedIceEndpoints SelectIceEndpoints(const std::vector<IceServerConfig>& servers, bool forceRelay)
+  {
+    SelectedIceEndpoints selected;
+    for (const auto& s : servers) {
+      if (selected.stunHost.empty() && !s.stunHost.empty()) {
+        selected.stunHost = s.stunHost;
+        selected.stunPort = s.stunPort;
+      }
+      if (!s.turnHost.empty()) {
+        selected.turnServers.push_back(s);
+      }
+    }
+    if (forceRelay && !selected.turnServers.empty()) {
+      selected.stunHost.clear();
+      selected.stunPort = 3478;
+    } else if (!forceRelay && selected.stunHost.empty() && !selected.turnServers.empty()) {
+      // A TURN server answers STUN Binding requests too when no explicit STUN URL was provided.
+      selected.stunHost = selected.turnServers[0].turnHost;
+      selected.stunPort = selected.turnServers[0].turnPort;
+    }
+    return selected;
+  }
+
+  bool IceAgent::Start(const std::vector<IceServerConfig>& servers, bool forceRelay)
   {
     {
       std::lock_guard lock(mMutex);
@@ -83,28 +155,21 @@ namespace native_ice::netlink
     juice_config_t config{};
     config.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
 
-    std::string selectedStunHost;
-    std::uint16_t selectedStunPort = 3478;
+    const SelectedIceEndpoints selected = SelectIceEndpoints(servers, forceRelay);
     std::vector<juice_turn_server_t> turnServers;
-
-    for (const auto& s : servers) {
-      if (selectedStunHost.empty() && !s.stunHost.empty()) {
-        selectedStunHost = s.stunHost;
-        selectedStunPort = s.stunPort;
-      }
-      if (!s.turnHost.empty()) {
-        juice_turn_server_t ts{};
-        ts.host = s.turnHost.c_str();
-        ts.port = s.turnPort;
-        ts.username = s.turnUsername.c_str();
-        ts.password = s.turnPassword.c_str();
-        turnServers.push_back(ts);
-      }
+    turnServers.reserve(selected.turnServers.size());
+    for (const auto& s : selected.turnServers) {
+      juice_turn_server_t ts{};
+      ts.host = s.turnHost.c_str();
+      ts.port = s.turnPort;
+      ts.username = s.turnUsername.c_str();
+      ts.password = s.turnPassword.c_str();
+      turnServers.push_back(ts);
     }
 
-    if (!selectedStunHost.empty()) {
-      config.stun_server_host = selectedStunHost.c_str();
-      config.stun_server_port = selectedStunPort;
+    if (!selected.stunHost.empty()) {
+      config.stun_server_host = selected.stunHost.c_str();
+      config.stun_server_port = selected.stunPort;
     }
     if (!turnServers.empty()) {
       config.turn_servers = turnServers.data();
@@ -187,22 +252,53 @@ namespace native_ice::netlink
     return std::string(buf);
   }
 
-  bool IceAgent::IsUsingRelay() const
+  namespace
   {
+    void ParseCandidateSummary(const char* sdp, std::string& outAddress, std::string& outType)
+    {
+      if (sdp == nullptr || *sdp == '\0') {
+        return;
+      }
+      std::string line(sdp);
+      if (line.rfind("a=candidate:", 0) == 0) {
+        line.erase(0, 12);
+      }
+      std::istringstream iss(line);
+      std::string foundation, component, protocol, priority, ip, port, typKw, type;
+      if (iss >> foundation >> component >> protocol >> priority >> ip >> port >> typKw >> type) {
+        if (typKw == "typ") {
+          outAddress = ip + ":" + port;
+          outType = type;
+        }
+      }
+    }
+  } // namespace
+
+  SelectedCandidatePair IceAgent::SelectedCandidates() const
+  {
+    SelectedCandidatePair pair;
     juice_agent* agent = nullptr;
     {
       std::lock_guard lock(mMutex);
       agent = mAgent;
     }
     if (agent == nullptr) {
-      return false;
+      return pair;
     }
     char local[512]{};
     char remote[512]{};
     if (juice_get_selected_candidates(agent, local, sizeof(local), remote, sizeof(remote)) != JUICE_ERR_SUCCESS) {
-      return false;
+      return pair;
     }
-    return std::strstr(local, "typ relay") != nullptr || std::strstr(remote, "typ relay") != nullptr;
+    ParseCandidateSummary(local, pair.localAddress, pair.localType);
+    ParseCandidateSummary(remote, pair.remoteAddress, pair.remoteType);
+    return pair;
+  }
+
+  bool IceAgent::IsUsingRelay() const
+  {
+    const SelectedCandidatePair pair = SelectedCandidates();
+    return pair.localType == "relay" || pair.remoteType == "relay";
   }
 
   bool IceAgent::Send(const std::uint8_t* data, std::size_t size)

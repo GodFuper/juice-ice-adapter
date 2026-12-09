@@ -1,11 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -61,13 +63,40 @@ namespace native_ice::bridge
 #endif
   }
 
-  inline bool WouldBlock()
+  inline int LastSocketError()
   {
 #ifdef _WIN32
-    const int err = WSAGetLastError();
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+  }
+
+  inline bool IsWouldBlockError(int err)
+  {
+#ifdef _WIN32
+    return err == WSAEWOULDBLOCK;
+#else
+    return err == EWOULDBLOCK || err == EAGAIN;
+#endif
+  }
+
+  inline bool IsTransientUdpError(int err)
+  {
+#ifdef _WIN32
+    return err == WSAECONNRESET || err == WSAEMSGSIZE || err == WSAEINTR;
+#else
+    return err == ECONNREFUSED || err == EINTR;
+#endif
+  }
+
+  inline bool WouldBlock()
+  {
+    const int err = LastSocketError();
+#ifdef _WIN32
     return err == WSAEWOULDBLOCK || err == WSAEINTR;
 #else
-    return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR;
+    return err == EWOULDBLOCK || err == EAGAIN || err == EINTR;
 #endif
   }
 
@@ -116,6 +145,13 @@ namespace native_ice::bridge
       return kInvalidSocket;
     }
 
+#ifdef _WIN32
+    // Prevent ICMP Port Unreachable on loopback from failing subsequent recvfrom() with WSAECONNRESET.
+    BOOL newBehavior = FALSE;
+    DWORD bytesReturned = 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned, nullptr, nullptr);
+#endif
+
     sockaddr_in actual{};
     socklen_t len = sizeof(actual);
     if (getsockname(s, reinterpret_cast<sockaddr*>(&actual), &len) == 0) {
@@ -123,4 +159,118 @@ namespace native_ice::bridge
     }
     return s;
   }
+
+  class WakeupChannel
+  {
+  public:
+    WakeupChannel() = default;
+    ~WakeupChannel() { Close(); }
+
+    WakeupChannel(const WakeupChannel&) = delete;
+    WakeupChannel& operator=(const WakeupChannel&) = delete;
+
+    bool Open()
+    {
+      if (mRead != kInvalidSocket) {
+        return true;
+      }
+#ifdef _WIN32
+      SocketHandle s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (s == kInvalidSocket) {
+        return false;
+      }
+      sockaddr_in addr{};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = 0;
+      if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        CloseSocket(s);
+        return false;
+      }
+      socklen_t len = sizeof(addr);
+      if (getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+          connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+          !SetNonBlocking(s)) {
+        CloseSocket(s);
+        return false;
+      }
+      BOOL newBehavior = FALSE;
+      DWORD bytesReturned = 0;
+      WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned, nullptr, nullptr);
+      mRead = s;
+      mWrite.store(s, std::memory_order_release);
+      return true;
+#else
+      int fds[2]{-1, -1};
+      if (pipe(fds) != 0) {
+        return false;
+      }
+      if (!SetNonBlocking(fds[0]) || !SetNonBlocking(fds[1])) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+      }
+      fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+      fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+      mRead = fds[0];
+      mWrite.store(fds[1], std::memory_order_release);
+      return true;
+#endif
+    }
+
+    void Signal()
+    {
+      const SocketHandle w = mWrite.load(std::memory_order_acquire);
+      if (w == kInvalidSocket) {
+        return;
+      }
+      const char byte = 1;
+#ifdef _WIN32
+      send(w, &byte, 1, 0);
+#else
+      const auto ignored = write(w, &byte, 1);
+      (void)ignored;
+#endif
+    }
+
+    void Drain()
+    {
+      if (mRead == kInvalidSocket) {
+        return;
+      }
+      char buf[64];
+      while (true) {
+#ifdef _WIN32
+        const int n = recv(mRead, buf, sizeof(buf), 0);
+#else
+        const ssize_t n = read(mRead, buf, sizeof(buf));
+#endif
+        if (n <= 0) {
+          break;
+        }
+      }
+    }
+
+    void Close()
+    {
+      SocketHandle w = mWrite.exchange(kInvalidSocket, std::memory_order_acq_rel);
+      if (mRead != kInvalidSocket) {
+#ifdef _WIN32
+        CloseSocket(mRead);
+        (void)w;
+#else
+        CloseSocket(mRead);
+        if (w != kInvalidSocket) {
+          CloseSocket(w);
+        }
+#endif
+      }
+    }
+
+    SocketHandle ReadHandle() const { return mRead; }
+
+  private:
+    SocketHandle mRead = kInvalidSocket;
+    std::atomic<SocketHandle> mWrite{kInvalidSocket};
+  };
 } // namespace native_ice::bridge

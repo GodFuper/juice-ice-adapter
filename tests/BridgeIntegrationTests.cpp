@@ -337,8 +337,10 @@ TEST(BridgeIntegrationTests, HandlesFragmentedTcpStatusAndQuit)
 
   ASSERT_FALSE(responses.empty());
   EXPECT_EQ(responses[0]["id"], 42);
-  EXPECT_EQ(responses[0]["result"]["version"], "juice-ice-adapter");
-  EXPECT_TRUE(responses[0]["result"].contains("gpgnet"));
+  ASSERT_TRUE(responses[0]["result"].is_string());
+  const auto statusObj = nlohmann::json::parse(responses[0]["result"].get<std::string>());
+  EXPECT_EQ(statusObj["version"], "juice-ice-adapter");
+  EXPECT_TRUE(statusObj.contains("gpgnet"));
 
   SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 43}, {"method", "quit"}, {"params", nlohmann::json::array()}});
   bridge.PollOnce();
@@ -453,7 +455,8 @@ TEST(BridgeIntegrationTests, DisconnectFromPeerCleansUpAndGpgDisconnectClearsPen
     return j.contains("id") && j["id"] == 4;
   });
   ASSERT_NE(statusIt, rpcResps.end());
-  EXPECT_TRUE((*statusIt)["result"]["relays"].empty());
+  ASSERT_TRUE((*statusIt)["result"].is_string());
+  EXPECT_TRUE(nlohmann::json::parse((*statusIt)["result"].get<std::string>())["relays"].empty());
 
   CloseSocket(gpg2);
   CloseSocket(rpc);
@@ -540,7 +543,8 @@ TEST(BridgeIntegrationTests, ConnectToPeerSkipsFailedPeerStart)
     return j.contains("id") && j["id"] == 2;
   });
   ASSERT_NE(statusIt, resps.end());
-  EXPECT_TRUE((*statusIt)["result"]["relays"].empty());
+  ASSERT_TRUE((*statusIt)["result"].is_string());
+  EXPECT_TRUE(nlohmann::json::parse((*statusIt)["result"].get<std::string>())["relays"].empty());
 
   CloseSocket(rpc);
 }
@@ -690,4 +694,231 @@ TEST(BridgeIntegrationTests, DisconnectsRpcClientExceedingInputLimit)
   }
   EXPECT_TRUE(sawEof);
   CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, RpcDisconnectStopsOutsideMatchButContinuesInMatch)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  // Outside match: closing RPC stops the bridge.
+  {
+    Logger log("");
+    BridgeOptions opts;
+    opts.id = 1;
+    opts.login = "IdleRpcExit";
+    Bridge bridge(opts, log);
+    ASSERT_TRUE(bridge.Listen());
+
+    SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+    ASSERT_NE(rpc, kInvalidSocket);
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CloseSocket(rpc);
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_TRUE(bridge.IsStopped());
+  }
+
+  // Active match (GPGNet in Launching): closing RPC keeps the bridge running.
+  {
+    Logger log("");
+    BridgeOptions opts;
+    opts.id = 2;
+    opts.login = "InMatchRpcExit";
+    Bridge bridge(opts, log);
+    ASSERT_TRUE(bridge.Listen());
+
+    SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+    SocketHandle gpg = ConnectTcpLoopback(bridge.GpgnetPort());
+    ASSERT_NE(rpc, kInvalidSocket);
+    ASSERT_NE(gpg, kInvalidSocket);
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    SendGpg(gpg, GpgMessage{"GameState", {std::string{"Launching"}}});
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    CloseSocket(rpc);
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_FALSE(bridge.IsStopped());
+    CloseSocket(gpg);
+  }
+}
+
+TEST(BridgeIntegrationTests, PeerQueuedBeforeInitialGpgConnectSurvivesAcceptGpg)
+{
+  ASSERT_TRUE(SocketsInit());
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "EarlyPeer";
+  Bridge bridge(opts, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  for (int i = 0; i < 10; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "connectToPeer"}, {"params", {"Peer2", 2, true}}});
+  for (int i = 0; i < 10; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  // First GPGNet connection must NOT drop peers created before the game connected.
+  SocketHandle gpg = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(gpg, kInvalidSocket);
+  for (int i = 0; i < 10; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  SendRpcLine(rpc, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "status"}, {"params", nlohmann::json::array()}});
+  std::string rpcBuf;
+  std::vector<nlohmann::json> resps;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    bridge.PollOnce();
+    DrainRpcLines(rpc, rpcBuf, resps);
+    if (std::any_of(resps.begin(), resps.end(), [](const nlohmann::json& j) { return j.contains("id") && j["id"] == 2; })) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  auto statusIt = std::find_if(resps.begin(), resps.end(), [](const nlohmann::json& j) {
+    return j.contains("id") && j["id"] == 2;
+  });
+  ASSERT_NE(statusIt, resps.end());
+  const auto statusObj = nlohmann::json::parse((*statusIt)["result"].get<std::string>());
+  EXPECT_EQ(statusObj["relays"].size(), 1u);
+
+  CloseSocket(gpg);
+  CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, TwoBridgesConnectReportCandidateTypesAndEmitOnConnectedFalseOnGpgExit)
+{
+  ASSERT_TRUE(SocketsInit());
+  Logger log("");
+
+  BridgeOptions optA;
+  optA.id = 101;
+  optA.login = "Alpha";
+  Bridge bridgeA(optA, log);
+  ASSERT_TRUE(bridgeA.Listen());
+
+  BridgeOptions optB;
+  optB.id = 102;
+  optB.login = "Bravo";
+  Bridge bridgeB(optB, log);
+  ASSERT_TRUE(bridgeB.Listen());
+
+  SocketHandle rpcA = ConnectTcpLoopback(bridgeA.RpcPort());
+  SocketHandle rpcB = ConnectTcpLoopback(bridgeB.RpcPort());
+  SocketHandle gpgA = ConnectTcpLoopback(bridgeA.GpgnetPort());
+  SocketHandle gpgB = ConnectTcpLoopback(bridgeB.GpgnetPort());
+  ASSERT_NE(rpcA, kInvalidSocket);
+  ASSERT_NE(rpcB, kInvalidSocket);
+  ASSERT_NE(gpgA, kInvalidSocket);
+  ASSERT_NE(gpgB, kInvalidSocket);
+
+  for (int i = 0; i < 10; ++i) {
+    bridgeA.PollOnce();
+    bridgeB.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  SendRpcLine(rpcA, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "connectToPeer"}, {"params", {"Bravo", 102, true}}});
+  SendRpcLine(rpcB, {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "joinGame"}, {"params", {"Alpha", 101}}});
+
+  std::string bufA;
+  std::string bufB;
+  std::vector<nlohmann::json> msgsA;
+  std::vector<nlohmann::json> msgsB;
+  bool connA = false;
+  bool connB = false;
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline && !(connA && connB)) {
+    bridgeA.PollOnce();
+    bridgeB.PollOnce();
+    DrainRpcLines(rpcA, bufA, msgsA);
+    DrainRpcLines(rpcB, bufB, msgsB);
+
+    for (const auto& m : msgsA) {
+      if (m.value("method", "") == "onIceMsg") {
+        SendRpcLine(rpcB, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "iceMsg"}, {"params", {101, m["params"][2]}}});
+      } else if (m.value("method", "") == "onConnected" && m["params"][2] == true) {
+        connA = true;
+      }
+    }
+    msgsA.clear();
+
+    for (const auto& m : msgsB) {
+      if (m.value("method", "") == "onIceMsg") {
+        SendRpcLine(rpcA, {{"jsonrpc", "2.0"}, {"id", 2}, {"method", "iceMsg"}, {"params", {102, m["params"][2]}}});
+      } else if (m.value("method", "") == "onConnected" && m["params"][2] == true) {
+        connB = true;
+      }
+    }
+    msgsB.clear();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(connA);
+  ASSERT_TRUE(connB);
+
+  // Verify status reports candidate types for the connected pair.
+  SendRpcLine(rpcA, {{"jsonrpc", "2.0"}, {"id", 3}, {"method", "status"}, {"params", nlohmann::json::array()}});
+  nlohmann::json statusObj;
+  const auto statusDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < statusDeadline) {
+    bridgeA.PollOnce();
+    DrainRpcLines(rpcA, bufA, msgsA);
+    auto it = std::find_if(msgsA.begin(), msgsA.end(), [](const nlohmann::json& j) {
+      return j.contains("id") && j["id"] == 3;
+    });
+    if (it != msgsA.end()) {
+      statusObj = nlohmann::json::parse((*it)["result"].get<std::string>());
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(statusObj["relays"].size(), 1u);
+  EXPECT_EQ(statusObj["relays"][0]["ice"]["loc_cand_type"], "host");
+  EXPECT_EQ(statusObj["relays"][0]["ice"]["rem_cand_type"], "host");
+
+  // Closing gpgA must close peers and emit onConnected(101, 102, false).
+  msgsA.clear();
+  CloseSocket(gpgA);
+  bool sawDown = false;
+  const auto downDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < downDeadline && !sawDown) {
+    bridgeA.PollOnce();
+    DrainRpcLines(rpcA, bufA, msgsA);
+    for (const auto& m : msgsA) {
+      if (m.value("method", "") == "onConnected" && m["params"][1] == 102 && m["params"][2] == false) {
+        sawDown = true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(sawDown);
+
+  CloseSocket(gpgB);
+  CloseSocket(rpcA);
+  CloseSocket(rpcB);
 }
