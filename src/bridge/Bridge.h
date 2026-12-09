@@ -76,7 +76,7 @@ namespace native_ice::bridge
     void HandleGpgDisconnect(const std::string& logReason);
     void HandleRpcClientLost(const std::string& logReason);
     void HandleGpgMessage(const GpgMessage& msg);
-    void ResetGpgClient(bool notifyDisconnected, bool closePeers);
+    void ResetGpgClient(bool notifyDisconnected, bool closePeers, bool clearPendingLobby);
     void ClosePeer(PeerSession& peer);
     void CloseAllPeers();
     void SendGpgMessage(const GpgMessage& msg);

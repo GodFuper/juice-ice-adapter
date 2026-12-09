@@ -120,5 +120,8 @@ namespace native_ice::bridge
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};
     std::chrono::steady_clock::time_point mLastRestart{};
+    static constexpr std::chrono::seconds kInitialHandshakeTimeout{6};
+    static constexpr std::chrono::seconds kMaxHandshakeTimeout{24};
+    std::chrono::seconds mHandshakeTimeout = kInitialHandshakeTimeout;
   };
 } // namespace native_ice::bridge

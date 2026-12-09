@@ -32,7 +32,7 @@ namespace native_ice::bridge
     void OnClientConnected();
     void OnClientDisconnected();
 
-    void HandleLine(const std::string& line, const RpcCallbacks& cb);
+    bool HandleLine(const std::string& line, const RpcCallbacks& cb);
     void Notify(const std::string& method, const nlohmann::json& params);
     std::vector<std::string> DrainOutgoing();
 

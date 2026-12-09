@@ -1,5 +1,6 @@
 #include "bridge/PeerSession.h"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -305,6 +306,7 @@ namespace native_ice::bridge
         if (mConnected) {
           mLastEchoSent = now;
           mLastEchoReply = now;
+          mHandshakeTimeout = kInitialHandshakeTimeout;
           const auto agent = GetAgent();
           mUsingRelay = mForceRelay || (agent && agent->IsUsingRelay());
           Log("Peer " + std::to_string(mRemoteId) + " path: " + (mUsingRelay ? "relay" : "direct"));
@@ -359,9 +361,10 @@ namespace native_ice::bridge
 
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking) &&
-        (now - mLastOfferSent >= std::chrono::seconds(4)))
+        (now - mLastOfferSent >= mHandshakeTimeout))
     {
       RestartAgent(now, "handshake timeout");
+      mHandshakeTimeout = std::min(mHandshakeTimeout * 2, kMaxHandshakeTimeout);
       return;
     }
 
@@ -420,7 +423,7 @@ namespace native_ice::bridge
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking))
     {
-      consider(mLastOfferSent + std::chrono::seconds(4));
+      consider(mLastOfferSent + mHandshakeTimeout);
     }
     return earliest;
   }

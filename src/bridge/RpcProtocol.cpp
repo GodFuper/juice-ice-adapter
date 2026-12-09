@@ -85,10 +85,10 @@ namespace native_ice::bridge
     mOutgoing.push_back(SerializeForJJsonPeer(resp));
   }
 
-  void RpcProtocol::HandleLine(const std::string& line, const RpcCallbacks& cb)
+  bool RpcProtocol::HandleLine(const std::string& line, const RpcCallbacks& cb)
   {
     if (line.empty()) {
-      return;
+      return true;
     }
 
     nlohmann::json req;
@@ -96,12 +96,12 @@ namespace native_ice::bridge
       req = nlohmann::json::parse(line);
     } catch (...) {
       QueueError(nullptr, -32700, "Parse error");
-      return;
+      return false;
     }
 
     if (!req.is_object() || !req.contains("method") || !req["method"].is_string()) {
       QueueError(req.contains("id") ? req["id"] : nlohmann::json(nullptr), -32600, "Invalid Request");
-      return;
+      return true;
     }
 
     const nlohmann::json id = req.contains("id") ? req["id"] : nlohmann::json(nullptr);
@@ -115,21 +115,21 @@ namespace native_ice::bridge
     } else if (method == "hostGame") {
       if (params.size() < 1 || !params[0].is_string()) {
         QueueError(id, -32602, "Invalid params for hostGame");
-        return;
+        return true;
       }
       if (cb.onHostGame) cb.onHostGame(params[0].get<std::string>());
       QueueResult(id, nullptr);
     } else if (method == "joinGame") {
       if (params.size() < 2 || !params[0].is_string() || !params[1].is_number_integer()) {
         QueueError(id, -32602, "Invalid params for joinGame");
-        return;
+        return true;
       }
       if (cb.onJoinGame) cb.onJoinGame(params[0].get<std::string>(), params[1].get<std::int64_t>());
       QueueResult(id, nullptr);
     } else if (method == "connectToPeer") {
       if (params.size() < 3 || !params[0].is_string() || !params[1].is_number_integer() || !params[2].is_boolean()) {
         QueueError(id, -32602, "Invalid params for connectToPeer");
-        return;
+        return true;
       }
       if (cb.onConnectToPeer) {
         cb.onConnectToPeer(
@@ -142,28 +142,28 @@ namespace native_ice::bridge
     } else if (method == "disconnectFromPeer") {
       if (params.size() < 1 || !params[0].is_number_integer()) {
         QueueError(id, -32602, "Invalid params for disconnectFromPeer");
-        return;
+        return true;
       }
       if (cb.onDisconnectFromPeer) cb.onDisconnectFromPeer(params[0].get<std::int64_t>());
       QueueResult(id, nullptr);
     } else if (method == "setLobbyInitMode") {
       if (params.size() < 1 || !params[0].is_string()) {
         QueueError(id, -32602, "Invalid params for setLobbyInitMode");
-        return;
+        return true;
       }
       if (cb.onSetLobbyInitMode) cb.onSetLobbyInitMode(params[0].get<std::string>());
       QueueResult(id, nullptr);
     } else if (method == "setIceServers") {
       if (params.size() < 1 || !params[0].is_array()) {
         QueueError(id, -32602, "Invalid params for setIceServers");
-        return;
+        return true;
       }
       if (cb.onSetIceServers) cb.onSetIceServers(params[0]);
       QueueResult(id, nullptr);
     } else if (method == "iceMsg") {
       if (params.size() < 2 || !params[0].is_number_integer()) {
         QueueError(id, -32602, "Invalid params for iceMsg");
-        return;
+        return true;
       }
       nlohmann::json payload;
       if (params[1].is_object()) {
@@ -173,22 +173,22 @@ namespace native_ice::bridge
           payload = nlohmann::json::parse(params[1].get<std::string>());
         } catch (...) {
           QueueError(id, -32602, "Invalid JSON string in iceMsg");
-          return;
+          return true;
         }
         if (!payload.is_object()) {
           QueueError(id, -32602, "iceMsg payload must be a JSON object");
-          return;
+          return true;
         }
       } else {
         QueueError(id, -32602, "Invalid payload type for iceMsg");
-        return;
+        return true;
       }
       if (cb.onIceMsg) cb.onIceMsg(params[0].get<std::int64_t>(), payload);
       QueueResult(id, nullptr);
     } else if (method == "sendToGpgNet") {
       if (params.size() < 1 || !params[0].is_string()) {
         QueueError(id, -32602, "Invalid params for sendToGpgNet");
-        return;
+        return true;
       }
       const nlohmann::json args =
         (params.size() >= 2 && params[1].is_array()) ? params[1] : nlohmann::json::array();
@@ -200,7 +200,7 @@ namespace native_ice::bridge
     } else if (method == "setKeepSessionOnGameExit") {
       if (params.size() < 1 || !params[0].is_number_integer()) {
         QueueError(id, -32602, "Invalid params for setKeepSessionOnGameExit");
-        return;
+        return true;
       }
       if (cb.onSetKeepSessionOnGameExit) cb.onSetKeepSessionOnGameExit(params[0].get<std::int64_t>());
       QueueResult(id, nullptr);
@@ -210,6 +210,7 @@ namespace native_ice::bridge
     } else {
       QueueError(id, -32601, "Method not found: " + method);
     }
+    return true;
   }
 
   void RpcProtocol::Notify(const std::string& method, const nlohmann::json& params)

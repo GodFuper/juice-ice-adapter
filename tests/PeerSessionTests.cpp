@@ -705,8 +705,8 @@ TEST(PeerSessionTests, OffererReoffersOnHandshakeTimeoutAndConvergesWithoutPingP
   ASSERT_EQ(offersA.size(), 1u);
   ASSERT_EQ(answersB.size(), 1u);
 
-  // Advance simulated clock past the 4s handshake timeout -> offerer must re-offer.
-  const auto afterTimeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  // Advance simulated clock past the 6s initial handshake timeout -> offerer must re-offer.
+  const auto afterTimeout = std::chrono::steady_clock::now() + std::chrono::seconds(7);
   offerer.Tick(afterTimeout);
   const auto reofferDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < reofferDeadline && offersA.size() < 2) {

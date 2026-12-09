@@ -474,7 +474,7 @@ namespace native_ice::bridge
     if (mSessionHoldDeadline.has_value()) {
       return true;
     }
-    return mGpgClient != kInvalidSocket && mGameState != "None" && mGameState != "Idle";
+    return mGpgClient != kInvalidSocket && mGameState == "Launching";
   }
 
   bool Bridge::ShouldHoldSessionOnExit() const
@@ -510,7 +510,7 @@ namespace native_ice::bridge
   void Bridge::HandleGpgDisconnect(const std::string& logReason)
   {
     const bool hold = ShouldHoldSessionOnExit();
-    ResetGpgClient(true, !hold);
+    ResetGpgClient(true, !hold, true);
     mLog.Write(logReason);
     if (hold) {
       StartSessionHold();
@@ -583,6 +583,7 @@ namespace native_ice::bridge
       return;
     }
 
+    bool parseError = false;
     std::size_t pos = 0;
     while ((pos = mRpcIn.find('\n')) != std::string::npos) {
       std::string line = mRpcIn.substr(0, pos);
@@ -591,8 +592,22 @@ namespace native_ice::bridge
         line.pop_back();
       }
       if (!line.empty()) {
-        mRpc.HandleLine(line, mRpcCallbacks);
+        if (!mRpc.HandleLine(line, mRpcCallbacks)) {
+          parseError = true;
+          break;
+        }
       }
+    }
+
+    if (parseError) {
+      const auto lines = mRpc.DrainOutgoing();
+      for (const auto& line : lines) {
+        const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
+        mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
+      }
+      FlushTcp(mRpcClient, mRpcOut);
+      HandleRpcClientLost("RPC client sent malformed JSON, disconnected");
+      return;
     }
 
     if (closed) {
@@ -625,14 +640,16 @@ namespace native_ice::bridge
     mPeers.clear();
   }
 
-  void Bridge::ResetGpgClient(bool notifyDisconnected, bool closePeers)
+  void Bridge::ResetGpgClient(bool notifyDisconnected, bool closePeers, bool clearPendingLobby)
   {
     CloseSocket(mGpgClient);
     mGpgIn = GpgDecoder{};
     mGpgOut.clear();
     mGameInLobby = false;
     mGameState = "None";
-    mPendingLobbyMessages.clear();
+    if (clearPendingLobby) {
+      mPendingLobbyMessages.clear();
+    }
     if (closePeers) {
       CloseAllPeers();
     }
@@ -654,7 +671,7 @@ namespace native_ice::bridge
     const bool wasConnected = (mGpgClient != kInvalidSocket);
     const bool keepPeers = wasConnected && ShouldHoldSessionOnExit();
     CancelSessionHold();
-    ResetGpgClient(wasConnected, wasConnected && !keepPeers);
+    ResetGpgClient(wasConnected, wasConnected && !keepPeers, wasConnected);
     mGpgClient = client;
     mRpc.NotifyConnectionStateChanged("Connected");
     mLog.Write("GPGNet game client connected");
@@ -780,9 +797,6 @@ namespace native_ice::bridge
   {
     auto it = mPeers.find(remoteId);
     if (it != mPeers.end() && it->second) {
-      if (it->second->IsConnected() && it->second->IsOfferer() == offerer) {
-        return it->second.get();
-      }
       ClosePeer(*it->second);
       mPeers.erase(it);
     }
@@ -861,7 +875,11 @@ namespace native_ice::bridge
     cb.onJoinGame = [connectPeer](const std::string& login, std::int64_t id) {
       connectPeer("JoinGame", login, id, false);
     };
-    cb.onConnectToPeer = [connectPeer](const std::string& login, std::int64_t id, bool offerer) {
+    cb.onConnectToPeer = [this, connectPeer](const std::string& login, std::int64_t id, bool offerer) {
+      if (mGameState == "Launching") {
+        mLog.Write("Not connecting: the game is Launching");
+        return;
+      }
       connectPeer("ConnectToPeer", login, id, offerer);
     };
     cb.onDisconnectFromPeer = [this](std::int64_t id) {
