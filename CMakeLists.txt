@@ -29,9 +29,17 @@ else()
     libjuice
     GIT_REPOSITORY https://github.com/paullouisageneau/libjuice.git
     GIT_TAG        v1.7.6
-    PATCH_COMMAND  git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-skip-private-relay-pairs.patch"
+    PATCH_COMMAND  git checkout -- src/
+      COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-skip-private-relay-pairs.patch"
   )
   FetchContent_MakeAvailable(libjuice)
+  file(READ "${libjuice_SOURCE_DIR}/src/addr.h" _libjuice_addr_h)
+  string(FIND "${_libjuice_addr_h}" "addr_is_private" _libjuice_patched_idx)
+  if(_libjuice_patched_idx EQUAL -1)
+    message(FATAL_ERROR
+      "libjuice at ${libjuice_SOURCE_DIR} is missing cmake/patches/libjuice-skip-private-relay-pairs.patch. "
+      "Delete ${CMAKE_BINARY_DIR}/_deps/libjuice-* and reconfigure.")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

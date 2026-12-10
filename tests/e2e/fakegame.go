@@ -17,6 +17,7 @@ import (
 type FakeGameOptions struct {
 	PingInterval time.Duration // default 100ms
 	PayloadBytes int           // optional minimum payload size in bytes
+	StayInLobby  bool          // do not auto-transition to GameState=Launching
 }
 
 // PeerMetrics summarizes UDP ping/pong health for one remote peer.
@@ -60,6 +61,7 @@ type FakeGame struct {
 	conn         net.Conn
 	pingInterval time.Duration
 	payloadBytes int
+	stayInLobby  bool
 	mu           sync.Mutex
 	udp          *net.UDPConn
 	peers        map[int64]*fakePeer
@@ -97,6 +99,7 @@ func StartFakeGameWithOptions(ctx context.Context, gpgPort int, uid int64, opts 
 		conn:         conn,
 		pingInterval: opts.PingInterval,
 		payloadBytes: opts.PayloadBytes,
+		stayInLobby:  opts.StayInLobby,
 		peers:        make(map[int64]*fakePeer),
 		lobbyReady:   make(chan struct{}),
 		launchedCh:   make(chan struct{}),
@@ -387,7 +390,7 @@ func (g *FakeGame) udpReadLoop(ctx context.Context, udp *net.UDPConn) {
 		}
 		g.mu.Unlock()
 
-		if allUp {
+		if allUp && !g.stayInLobby {
 			g.launchedOnce.Do(func() {
 				if b, err := EncodeGpgMessage(GpgMessage{Command: "GameState", Args: []any{"Launching"}}); err == nil {
 					_, _ = g.conn.Write(b)

@@ -306,6 +306,34 @@ def check_cpp_examples() -> list[str]:
     return errors
 
 
+def check_no_local_paths() -> list[str]:
+    """Reject machine-local file:// URIs and Windows drive paths in tracked Markdown files."""
+    errors: list[str] = []
+    local_path_re = re.compile(r"file:///|[A-Za-z]:\\")
+    res = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "*.md"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        md_files = [ROOT / line for line in res.stdout.splitlines() if line.strip()]
+    else:
+        md_files = [
+            p for p in ROOT.rglob("*.md")
+            if not any(part in {".git", "build", ".agents"} for part in p.parts)
+        ]
+    for md in md_files:
+        if not md.exists():
+            continue
+        for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
+            m = local_path_re.search(line)
+            if m:
+                errors.append(
+                    f"LocalPath: {md.relative_to(ROOT)}:{lineno}: machine-local path '{m.group(0)}' is not allowed"
+                )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--update-urls", action="store_true")
@@ -320,6 +348,7 @@ def main() -> int:
     errors.extend(check_coverage(entries))
     errors.extend(check_cross_links(entries))
     errors.extend(check_urls(page_anchors, args.update_urls))
+    errors.extend(check_no_local_paths())
     if args.compile_examples:
         errors.extend(check_cpp_examples())
 

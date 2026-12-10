@@ -474,7 +474,7 @@ func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
 		if _, err := p.rpc.Call("setLobbyInitMode", "normal"); err != nil {
 			t.Fatalf("%s setLobbyInitMode: %v", p.login, err)
 		}
-		g, err := StartFakeGame(ctx, p.gpgPort, p.uid)
+		g, err := StartFakeGameWithOptions(ctx, p.gpgPort, p.uid, FakeGameOptions{StayInLobby: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -555,7 +555,22 @@ func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
 	}
 	waitConnected(false, false, 5*time.Second)
 	// Let faf-ice-adapter.jar finish async ice4j teardown before reconnecting the same peer id.
-	time.Sleep(300 * time.Millisecond)
+	teardownDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(teardownDeadline) {
+		resp, err := pB.rpc.Call("status")
+		if err == nil {
+			var stStr string
+			if err := json.Unmarshal(resp.Result, &stStr); err == nil {
+				var st struct {
+					Relays []any `json:"relays"`
+				}
+				if json.Unmarshal([]byte(stStr), &st) == nil && len(st.Relays) == 0 {
+					break
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	pB.mu.Lock()
 	pB.connected[pA.uid] = false
 	pB.mu.Unlock()
