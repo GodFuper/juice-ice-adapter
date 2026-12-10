@@ -47,6 +47,28 @@ namespace native_ice::netlink
 
     std::mutex gLogMutex;
     std::function<void(const std::string&)> gLogCallback;
+    juice_log_level_t gConfiguredLogLevel = JUICE_LOG_LEVEL_WARN;
+
+    int LogVerbosityRank(juice_log_level_t level)
+    {
+      switch (level) {
+        case JUICE_LOG_LEVEL_NONE:    return 0;
+        case JUICE_LOG_LEVEL_FATAL:   return 1;
+        case JUICE_LOG_LEVEL_ERROR:   return 2;
+        case JUICE_LOG_LEVEL_WARN:    return 3;
+        case JUICE_LOG_LEVEL_INFO:    return 4;
+        case JUICE_LOG_LEVEL_DEBUG:   return 5;
+        case JUICE_LOG_LEVEL_VERBOSE: return 6;
+      }
+      return 3;
+    }
+
+    bool IsNoisyHandshakeWarn(const std::string& text)
+    {
+      return text.find("Received unexpected non-STUN datagram") != std::string::npos
+          || text.find("Send failed, errno=10051") != std::string::npos
+          || text.find("Send failed, errno=101") != std::string::npos;
+    }
 
     const char* JuiceLogLevelName(juice_log_level_t level)
     {
@@ -64,16 +86,27 @@ namespace native_ice::netlink
 
     void OnJuiceLog(juice_log_level_t level, const char* message)
     {
+      if (message == nullptr) {
+        return;
+      }
+
+      std::string text(message);
+      while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+      }
+
+      if (level == JUICE_LOG_LEVEL_WARN && IsNoisyHandshakeWarn(text)) {
+        level = JUICE_LOG_LEVEL_DEBUG;
+      }
+
       std::function<void(const std::string&)> cb;
+      juice_log_level_t configuredLevel = JUICE_LOG_LEVEL_WARN;
       {
         std::lock_guard lock(gLogMutex);
         cb = gLogCallback;
+        configuredLevel = gConfiguredLogLevel;
       }
-      if (cb && message != nullptr) {
-        std::string text(message);
-        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
-          text.pop_back();
-        }
+      if (cb && LogVerbosityRank(level) <= LogVerbosityRank(configuredLevel)) {
         cb(std::string("libjuice [") + JuiceLogLevelName(level) + "] " + text);
       }
     }
@@ -82,17 +115,20 @@ namespace native_ice::netlink
   void SetIceLogCallback(std::function<void(const std::string&)> cb)
   {
     const bool hasCb = static_cast<bool>(cb);
-    {
-      std::lock_guard lock(gLogMutex);
-      gLogCallback = std::move(cb);
-    }
+    juice_log_level_t level = JUICE_LOG_LEVEL_WARN;
     if (hasCb) {
-      juice_log_level_t level = JUICE_LOG_LEVEL_WARN;
       if (const char* env = std::getenv("JUICE_LOG_LEVEL")) {
         if (std::strcmp(env, "VERBOSE") == 0) level = JUICE_LOG_LEVEL_VERBOSE;
         else if (std::strcmp(env, "DEBUG") == 0) level = JUICE_LOG_LEVEL_DEBUG;
         else if (std::strcmp(env, "INFO") == 0) level = JUICE_LOG_LEVEL_INFO;
       }
+    }
+    {
+      std::lock_guard lock(gLogMutex);
+      gLogCallback = std::move(cb);
+      gConfiguredLogLevel = level;
+    }
+    if (hasCb) {
       juice_set_log_level(level);
       juice_set_log_handler(&OnJuiceLog);
     } else {
