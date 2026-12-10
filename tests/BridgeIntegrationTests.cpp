@@ -899,7 +899,9 @@ TEST(BridgeIntegrationTests, TwoBridgesConnectReportCandidateTypesAndEmitOnConne
   }
   ASSERT_EQ(statusObj["relays"].size(), 1u);
   EXPECT_EQ(statusObj["relays"][0]["ice"]["loc_cand_type"], "host");
-  EXPECT_EQ(statusObj["relays"][0]["ice"]["rem_cand_type"], "host");
+  const auto remCandType = statusObj["relays"][0]["ice"]["rem_cand_type"].get<std::string>();
+  // libjuice >= 1.7.6 preserves early prflx if STUN arrives before the peer's iceMsg is pumped.
+  EXPECT_TRUE(remCandType == "host" || remCandType == "prflx") << "rem_cand_type=" << remCandType;
 
   // Closing gpgA must close peers and emit onConnected(101, 102, false).
   msgsA.clear();
