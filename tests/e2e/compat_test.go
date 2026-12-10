@@ -528,7 +528,9 @@ func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for connected=%v between juice and jar", want)
+		outA, _ := os.ReadFile(filepath.Join(pA.logDir, "adapter-stdout.log"))
+		outB, _ := os.ReadFile(filepath.Join(pB.logDir, "adapter-stdout.log"))
+		t.Fatalf("timed out waiting for connected=%v between juice and jar\n--- A ---\n%s\n--- B ---\n%s", want, string(outA), string(outB))
 	}
 
 	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
@@ -563,6 +565,131 @@ func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitConnected(true, true, 20*time.Second)
+
+	_, _ = pA.rpc.Call("quit")
+	_, _ = pB.rpc.Call("quit")
+	cancel()
+	<-pumpDone
+}
+
+// TestJuiceTurnFallbackWithoutForceRelay models two Symmetric NATs locally by
+// keeping host/srflx candidates in the SDP (pointing to an unreachable port)
+// without --force-relay so libjuice must fall back to LocalTurnServer.
+func TestJuiceTurnFallbackWithoutForceRelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	turnSrv, err := StartLocalTurnServer()
+	if err != nil {
+		t.Fatalf("StartLocalTurnServer: %v", err)
+	}
+	defer turnSrv.Close()
+
+	deadPort := freeUdpPort(t)
+	sabotageDirectCandidates := func(raw json.RawMessage) json.RawMessage {
+		var inner string
+		if len(raw) > 0 && raw[0] == '"' {
+			if err := json.Unmarshal(raw, &inner); err == nil {
+				raw = json.RawMessage(inner)
+			}
+		}
+		var msg map[string]any
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			return raw
+		}
+		cands, ok := msg["candidates"].([]any)
+		if !ok {
+			return raw
+		}
+		for _, item := range cands {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := c["type"].(string); typ != "RELAYED_CANDIDATE" {
+				c["port"] = deadPort
+			}
+		}
+		out, err := json.Marshal(msg)
+		if err != nil {
+			return raw
+		}
+		return out
+	}
+
+	var pA, pB *playerHarness
+	pA = startPlayerAdapter(t, ctx, kindJuice, 11, "TurnNoForceA", false, func(remoteID int64, payload json.RawMessage) {
+		if pB == nil {
+			return
+		}
+		pB.mu.Lock()
+		pB.iceQueue = append(pB.iceQueue, iceEnvelope{remoteID: 11, payload: sabotageDirectCandidates(payload)})
+		pB.mu.Unlock()
+	})
+	pB = startPlayerAdapter(t, ctx, kindJuice, 12, "TurnNoForceB", false, func(remoteID int64, payload json.RawMessage) {
+		pA.mu.Lock()
+		pA.iceQueue = append(pA.iceQueue, iceEnvelope{remoteID: 12, payload: sabotageDirectCandidates(payload)})
+		pA.mu.Unlock()
+	})
+
+	for _, p := range []*playerHarness{pA, pB} {
+		if _, err := p.rpc.Call("setIceServers", turnSrv.IceServerConfigs()); err != nil {
+			t.Fatalf("%s setIceServers: %v", p.login, err)
+		}
+		g, err := StartFakeGame(ctx, p.gpgPort, p.uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.game = g
+		if err := p.game.WaitLobby(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := pA.rpc.Call("hostGame", "scmp_009"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatal(err)
+	}
+
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			for _, p := range []*playerHarness{pA, pB} {
+				p.mu.Lock()
+				q := p.iceQueue
+				p.iceQueue = nil
+				p.mu.Unlock()
+				for _, env := range q {
+					if _, err := p.rpc.Call("iceMsg", env.remoteID, string(env.payload)); err != nil {
+						t.Logf("%s iceMsg error: %v", p.login, err)
+					}
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+
+	if err := pA.game.WaitLaunched(25 * time.Second); err != nil {
+		outA, _ := os.ReadFile(filepath.Join(pA.logDir, "adapter-stdout.log"))
+		outB, _ := os.ReadFile(filepath.Join(pB.logDir, "adapter-stdout.log"))
+		t.Fatalf("%v\n--- A ---\n%s\n--- B ---\n%s", err, string(outA), string(outB))
+	}
+	if err := pB.game.WaitLaunched(25 * time.Second); err != nil {
+		outA, _ := os.ReadFile(filepath.Join(pA.logDir, "adapter-stdout.log"))
+		outB, _ := os.ReadFile(filepath.Join(pB.logDir, "adapter-stdout.log"))
+		t.Fatalf("%v\n--- A ---\n%s\n--- B ---\n%s", err, string(outA), string(outB))
+	}
 
 	_, _ = pA.rpc.Call("quit")
 	_, _ = pB.rpc.Call("quit")

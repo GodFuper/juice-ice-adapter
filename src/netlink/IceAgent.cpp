@@ -2,6 +2,7 @@
 
 #include <juice/juice.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -86,7 +87,13 @@ namespace native_ice::netlink
       gLogCallback = std::move(cb);
     }
     if (hasCb) {
-      juice_set_log_level(JUICE_LOG_LEVEL_WARN);
+      juice_log_level_t level = JUICE_LOG_LEVEL_WARN;
+      if (const char* env = std::getenv("JUICE_LOG_LEVEL")) {
+        if (std::strcmp(env, "VERBOSE") == 0) level = JUICE_LOG_LEVEL_VERBOSE;
+        else if (std::strcmp(env, "DEBUG") == 0) level = JUICE_LOG_LEVEL_DEBUG;
+        else if (std::strcmp(env, "INFO") == 0) level = JUICE_LOG_LEVEL_INFO;
+      }
+      juice_set_log_level(level);
       juice_set_log_handler(&OnJuiceLog);
     } else {
       juice_set_log_handler(nullptr);

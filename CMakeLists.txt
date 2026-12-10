@@ -28,7 +28,8 @@ else()
   FetchContent_Declare(
     libjuice
     GIT_REPOSITORY https://github.com/paullouisageneau/libjuice.git
-    GIT_TAG        v1.7.4
+    GIT_TAG        v1.7.6
+    PATCH_COMMAND  git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-skip-private-relay-pairs.patch"
   )
   FetchContent_MakeAvailable(libjuice)
 endif()

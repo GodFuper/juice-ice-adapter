@@ -1,0 +1,98 @@
+diff --git a/src/addr.c b/src/addr.c
+index 0a6993d..1b5e68c 100644
+--- a/src/addr.c
++++ b/src/addr.c
+@@ -115,6 +115,40 @@ bool addr_is_local(const struct sockaddr *sa) {
+ 	}
+ }
+ 
++
++static bool is_private_v4(const uint8_t *b) {
++	if (b[0] == 10)
++		return true;
++	if (b[0] == 172 && (b[1] & 0xF0) == 16)
++		return true;
++	if (b[0] == 192 && b[1] == 168)
++		return true;
++	if (b[0] == 100 && (b[1] & 0xC0) == 64)
++		return true;
++	return false;
++}
++
++bool addr_is_private(const struct sockaddr *sa) {
++	if (addr_is_any(sa) || addr_is_local(sa))
++		return true;
++	switch (sa->sa_family) {
++	case AF_INET: {
++		const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
++		return is_private_v4((const uint8_t *)&sin->sin_addr);
++	}
++	case AF_INET6: {
++		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
++		if ((sin6->sin6_addr.s6_addr[0] & 0xFE) == 0xFC)
++			return true;
++		if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr))
++			return is_private_v4((const uint8_t *)&sin6->sin6_addr + 12);
++		return false;
++	}
++	default:
++		return false;
++	}
++}
++
+ bool addr_unmap_inet6_v4mapped(struct sockaddr *sa, socklen_t *len) {
+ 	if (sa->sa_family != AF_INET6)
+ 		return false;
+diff --git a/src/addr.h b/src/addr.h
+index 2cef8b6..7be43e6 100644
+--- a/src/addr.h
++++ b/src/addr.h
+@@ -24,6 +24,7 @@ uint16_t addr_get_port(const struct sockaddr *sa);
+ int addr_set_port(struct sockaddr *sa, uint16_t port);
+ bool addr_is_any(const struct sockaddr *sa);
+ bool addr_is_local(const struct sockaddr *sa);
++bool addr_is_private(const struct sockaddr *sa);
+ bool addr_unmap_inet6_v4mapped(struct sockaddr *sa, socklen_t *len);
+ bool addr_map_inet6_v4mapped(struct sockaddr_storage *ss, socklen_t *len);
+ bool addr_is_equal(const struct sockaddr *a, const struct sockaddr *b, bool compare_ports);
+diff --git a/src/agent.c b/src/agent.c
+index c5636df..0d3df6b 100644
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -2299,6 +2299,18 @@ int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry,
+ 	return agent_input(agent, buf, length, &src, &entry->relayed);
+ }
+ 
++static bool agent_should_pair_relay_with_remote(const ice_candidate_t *local,
++                                                const ice_candidate_t *remote) {
++	if (local->resolved.addr.ss_family != remote->resolved.addr.ss_family)
++		return false;
++	// Public TURN relays cannot reach private/link-local/loopback addresses;
++	// coturn closes the allocation on ENETUNREACH if SendIndication targets them.
++	if (!addr_is_private((const struct sockaddr *)&local->resolved.addr) &&
++	    addr_is_private((const struct sockaddr *)&remote->resolved.addr))
++		return false;
++	return true;
++}
++
+ int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record) {
+ 	if (ice_find_candidate_from_addr(&agent->local, record, ICE_CANDIDATE_TYPE_RELAYED)) {
+ 		JLOG_VERBOSE("The relayed local candidate already exists");
+@@ -2326,7 +2338,7 @@ int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t
+ 	ice_candidate_t *local = agent->local.candidates + agent->local.candidates_count - 1;
+ 	for (int i = 0; i < agent->remote.candidates_count; ++i) {
+ 		ice_candidate_t *remote = agent->remote.candidates + i;
+-		if (local->resolved.addr.ss_family == remote->resolved.addr.ss_family)
++		if (agent_should_pair_relay_with_remote(local, remote))
+ 			agent_add_candidate_pair(agent, local, remote);
+ 	}
+ 
+@@ -2532,7 +2544,7 @@ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *
+ 	for (int i = 0; i < agent->local.candidates_count; ++i) {
+ 		ice_candidate_t *local = agent->local.candidates + i;
+ 		if (local->type == ICE_CANDIDATE_TYPE_RELAYED &&
+-		    local->resolved.addr.ss_family == remote->resolved.addr.ss_family)
++		    agent_should_pair_relay_with_remote(local, remote))
+ 			if (agent_add_candidate_pair(agent, local, remote))
+ 				return -1;
+ 	}
