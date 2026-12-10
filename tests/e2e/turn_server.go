@@ -41,13 +41,26 @@ func pickTurnIP() string {
 }
 
 func StartLocalTurnServer() (*LocalTurnServer, error) {
+	return StartLocalTurnServerWithRelayIP("")
+}
+
+func StartLocalTurnServerWithRelayIP(advertisedRelayIP string) (*LocalTurnServer, error) {
 	ip := pickTurnIP()
+	if advertisedRelayIP != "" {
+		ip = "127.0.0.1"
+	}
 	udpLn, err := net.ListenPacket("udp4", ip+":0")
 	if err != nil {
 		ip = "127.0.0.1"
 		udpLn, err = net.ListenPacket("udp4", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
+		}
+	}
+	relayAddr := net.ParseIP(ip)
+	if advertisedRelayIP != "" {
+		if parsed := net.ParseIP(advertisedRelayIP); parsed != nil {
+			relayAddr = parsed
 		}
 	}
 	port := udpLn.LocalAddr().(*net.UDPAddr).Port
@@ -69,7 +82,7 @@ func StartLocalTurnServer() (*LocalTurnServer, error) {
 			{
 				PacketConn: udpLn,
 				RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{
-					RelayAddress: net.ParseIP(ip),
+					RelayAddress: relayAddr,
 					Address:      ip,
 				},
 			},

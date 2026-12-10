@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -689,6 +691,251 @@ func TestJuiceTurnFallbackWithoutForceRelay(t *testing.T) {
 		outA, _ := os.ReadFile(filepath.Join(pA.logDir, "adapter-stdout.log"))
 		outB, _ := os.ReadFile(filepath.Join(pB.logDir, "adapter-stdout.log"))
 		t.Fatalf("%v\n--- A ---\n%s\n--- B ---\n%s", err, string(outA), string(outB))
+	}
+
+	_, _ = pA.rpc.Call("quit")
+	_, _ = pB.rpc.Call("quit")
+	cancel()
+	<-pumpDone
+}
+
+// extractTurnXorPeerIPv4 returns the IPv4 XOR-PEER-ADDRESS from STUN CreatePermission (0x0008)
+// or SendIndication (0x0016) packets, or nil for all other packets.
+func extractTurnXorPeerIPv4(pkt []byte) net.IP {
+	if len(pkt) < 20 || binary.BigEndian.Uint32(pkt[4:8]) != 0x2112A442 {
+		return nil
+	}
+	msgType := binary.BigEndian.Uint16(pkt[0:2])
+	if msgType != 0x0008 && msgType != 0x0016 {
+		return nil
+	}
+	msgLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	end := 20 + msgLen
+	if end > len(pkt) {
+		end = len(pkt)
+	}
+	for off := 20; off+4 <= end; {
+		attrType := binary.BigEndian.Uint16(pkt[off : off+2])
+		attrLen := int(binary.BigEndian.Uint16(pkt[off+2 : off+4]))
+		valStart := off + 4
+		if valStart+attrLen > end {
+			break
+		}
+		if attrType == 0x0012 && attrLen >= 8 && pkt[valStart+1] == 0x01 {
+			val := pkt[valStart+4 : valStart+8]
+			return net.IPv4(val[0]^0x21, val[1]^0x12, val[2]^0xA4, val[3]^0x42)
+		}
+		off = valStart + ((attrLen + 3) &^ 3)
+	}
+	return nil
+}
+
+// TestJuicePublicRelaySkipsPrivateHostPeers verifies that when libjuice holds a public
+// RELAYED candidate (203.0.113.2) and receives a private RFC1918 host candidate from a peer,
+// it never sends TURN CreatePermission or SendIndication to that private IP (which causes
+// coturn to close the client's allocation on ENETUNREACH).
+func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	turnSrv, err := StartLocalTurnServerWithRelayIP("203.0.113.2")
+	if err != nil {
+		t.Fatalf("StartLocalTurnServerWithRelayIP: %v", err)
+	}
+	defer turnSrv.Close()
+
+	proxyLn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	defer proxyLn.Close()
+	proxyPort := proxyLn.LocalAddr().(*net.UDPAddr).Port
+
+	turnTarget, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", turnSrv.IP, turnSrv.Port))
+	if err != nil {
+		t.Fatalf("resolve turnTarget: %v", err)
+	}
+
+	var privateTargetHits atomic.Int32
+	var publicTargetHits atomic.Int32
+	var mu sync.Mutex
+	sessions := map[string]*net.UDPConn{}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, clientAddr, err := proxyLn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			key := clientAddr.String()
+
+			if peerIP := extractTurnXorPeerIPv4(pkt); peerIP != nil {
+				if peerIP.IsPrivate() || peerIP.IsLoopback() || peerIP.IsLinkLocalUnicast() {
+					t.Logf("proxy saw TURN %04x to private peer %s", binary.BigEndian.Uint16(pkt[0:2]), peerIP)
+					privateTargetHits.Add(1)
+					continue
+				}
+				publicTargetHits.Add(1)
+			}
+
+			mu.Lock()
+			upstream := sessions[key]
+			if upstream == nil {
+				c, err := net.DialUDP("udp4", nil, turnTarget)
+				if err == nil {
+					upstream = c
+					sessions[key] = c
+					ca := clientAddr
+					go func(uc *net.UDPConn, dst net.Addr) {
+						rbuf := make([]byte, 4096)
+						for {
+							rn, err := uc.Read(rbuf)
+							if err != nil {
+								return
+							}
+							_, _ = proxyLn.WriteTo(rbuf[:rn], dst)
+						}
+					}(c, ca)
+				}
+			}
+			mu.Unlock()
+			if upstream != nil {
+				_, _ = upstream.Write(pkt)
+			}
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		for _, c := range sessions {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+
+	deadPort := freeUdpPort(t)
+	rewriteCandidates := func(raw json.RawMessage) json.RawMessage {
+		var inner string
+		if len(raw) > 0 && raw[0] == '"' {
+			if err := json.Unmarshal(raw, &inner); err == nil {
+				raw = json.RawMessage(inner)
+			}
+		}
+		var msg map[string]any
+		if err := json.Unmarshal(raw, &msg); err != nil {
+			return raw
+		}
+		cands, ok := msg["candidates"].([]any)
+		if !ok {
+			return raw
+		}
+		for _, item := range cands {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch typ, _ := c["type"].(string); typ {
+			case "HOST_CANDIDATE":
+				c["ip"] = "192.168.250.100"
+				c["port"] = deadPort
+			case "SERVER_REFLEXIVE_CANDIDATE":
+				c["port"] = deadPort
+			}
+		}
+		out, err := json.Marshal(msg)
+		if err != nil {
+			return raw
+		}
+		return out
+	}
+
+	iceServers := []map[string]any{
+		{"urls": []string{fmt.Sprintf("stun://127.0.0.1:%d", proxyPort)}},
+		{
+			"urls":       []string{fmt.Sprintf("turn://127.0.0.1:%d?transport=udp", proxyPort)},
+			"username":   turnSrv.User,
+			"credential": turnSrv.Pass,
+		},
+	}
+
+	var pA, pB *playerHarness
+	pA = startPlayerAdapter(t, ctx, kindJuice, 21, "PublicRelayA", false, func(_ int64, payload json.RawMessage) {
+		if pB == nil {
+			return
+		}
+		pB.mu.Lock()
+		pB.iceQueue = append(pB.iceQueue, iceEnvelope{remoteID: 21, payload: rewriteCandidates(payload)})
+		pB.mu.Unlock()
+	})
+	pB = startPlayerAdapter(t, ctx, kindJuice, 22, "PublicRelayB", false, func(_ int64, payload json.RawMessage) {
+		pA.mu.Lock()
+		pA.iceQueue = append(pA.iceQueue, iceEnvelope{remoteID: 22, payload: rewriteCandidates(payload)})
+		pA.mu.Unlock()
+	})
+
+	for _, p := range []*playerHarness{pA, pB} {
+		if _, err := p.rpc.Call("setIceServers", iceServers); err != nil {
+			t.Fatalf("%s setIceServers: %v", p.login, err)
+		}
+		g, err := StartFakeGame(ctx, p.gpgPort, p.uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.game = g
+		if err := p.game.WaitLobby(10 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := pA.rpc.Call("hostGame", "scmp_009"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pA.rpc.Call("connectToPeer", pB.login, pB.uid, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pB.rpc.Call("joinGame", pA.login, pA.uid); err != nil {
+		t.Fatal(err)
+	}
+
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			for _, p := range []*playerHarness{pA, pB} {
+				p.mu.Lock()
+				q := p.iceQueue
+				p.iceQueue = nil
+				p.mu.Unlock()
+				for _, env := range q {
+					if _, err := p.rpc.Call("iceMsg", env.remoteID, string(env.payload)); err != nil {
+						t.Logf("%s iceMsg error: %v", p.login, err)
+					}
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if publicTargetHits.Load() >= 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if publicTargetHits.Load() < 2 {
+		t.Fatalf("expected libjuice to send TURN checks to public relay 203.0.113.2, got %d", publicTargetHits.Load())
+	}
+	// Give connectivity checks a moment to ensure no delayed private-IP TURN requests are sent.
+	time.Sleep(500 * time.Millisecond)
+
+	if hits := privateTargetHits.Load(); hits != 0 {
+		t.Fatalf("libjuice sent %d TURN CreatePermission/SendIndication packets to private host IP", hits)
 	}
 
 	_, _ = pA.rpc.Call("quit")
