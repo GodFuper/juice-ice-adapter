@@ -574,6 +574,35 @@ func TestCompatJuiceJarLostOfferAndReconnect(t *testing.T) {
 	<-pumpDone
 }
 
+// rewriteIceCandidates unwraps an optional JSON-quoted ICE message, applies mutate to each
+// candidate object, and re-marshals the payload.
+func rewriteIceCandidates(raw json.RawMessage, mutate func(map[string]any)) json.RawMessage {
+	var inner string
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &inner); err == nil {
+			raw = json.RawMessage(inner)
+		}
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return raw
+	}
+	cands, ok := msg["candidates"].([]any)
+	if !ok {
+		return raw
+	}
+	for _, item := range cands {
+		if c, ok := item.(map[string]any); ok {
+			mutate(c)
+		}
+	}
+	out, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // TestJuiceTurnFallbackWithoutForceRelay models two Symmetric NATs locally by
 // keeping host/srflx candidates in the SDP (pointing to an unreachable port)
 // without --force-relay so libjuice must fall back to LocalTurnServer.
@@ -589,34 +618,11 @@ func TestJuiceTurnFallbackWithoutForceRelay(t *testing.T) {
 
 	deadPort := freeUdpPort(t)
 	sabotageDirectCandidates := func(raw json.RawMessage) json.RawMessage {
-		var inner string
-		if len(raw) > 0 && raw[0] == '"' {
-			if err := json.Unmarshal(raw, &inner); err == nil {
-				raw = json.RawMessage(inner)
-			}
-		}
-		var msg map[string]any
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			return raw
-		}
-		cands, ok := msg["candidates"].([]any)
-		if !ok {
-			return raw
-		}
-		for _, item := range cands {
-			c, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
+		return rewriteIceCandidates(raw, func(c map[string]any) {
 			if typ, _ := c["type"].(string); typ != "RELAYED_CANDIDATE" {
 				c["port"] = deadPort
 			}
-		}
-		out, err := json.Marshal(msg)
-		if err != nil {
-			return raw
-		}
-		return out
+		})
 	}
 
 	var pA, pB *playerHarness
@@ -758,9 +764,12 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 
 	var privateTargetHits atomic.Int32
 	var publicTargetHits atomic.Int32
+	var firstPrivatePeer atomic.Value
 	var mu sync.Mutex
 	sessions := map[string]*net.UDPConn{}
+	proxyDone := make(chan struct{})
 	go func() {
+		defer close(proxyDone)
 		buf := make([]byte, 4096)
 		for {
 			n, clientAddr, err := proxyLn.ReadFrom(buf)
@@ -772,8 +781,9 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 
 			if peerIP := extractTurnXorPeerIPv4(pkt); peerIP != nil {
 				if peerIP.IsPrivate() || peerIP.IsLoopback() || peerIP.IsLinkLocalUnicast() {
-					t.Logf("proxy saw TURN %04x to private peer %s", binary.BigEndian.Uint16(pkt[0:2]), peerIP)
-					privateTargetHits.Add(1)
+					if privateTargetHits.Add(1) == 1 {
+						firstPrivatePeer.Store(peerIP.String())
+					}
 					continue
 				}
 				publicTargetHits.Add(1)
@@ -806,6 +816,8 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 		}
 	}()
 	defer func() {
+		_ = proxyLn.Close()
+		<-proxyDone
 		mu.Lock()
 		for _, c := range sessions {
 			_ = c.Close()
@@ -815,25 +827,7 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 
 	deadPort := freeUdpPort(t)
 	rewriteCandidates := func(raw json.RawMessage) json.RawMessage {
-		var inner string
-		if len(raw) > 0 && raw[0] == '"' {
-			if err := json.Unmarshal(raw, &inner); err == nil {
-				raw = json.RawMessage(inner)
-			}
-		}
-		var msg map[string]any
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			return raw
-		}
-		cands, ok := msg["candidates"].([]any)
-		if !ok {
-			return raw
-		}
-		for _, item := range cands {
-			c, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
+		return rewriteIceCandidates(raw, func(c map[string]any) {
 			switch typ, _ := c["type"].(string); typ {
 			case "HOST_CANDIDATE":
 				c["ip"] = "192.168.250.100"
@@ -841,12 +835,7 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 			case "SERVER_REFLEXIVE_CANDIDATE":
 				c["port"] = deadPort
 			}
-		}
-		out, err := json.Marshal(msg)
-		if err != nil {
-			return raw
-		}
-		return out
+		})
 	}
 
 	iceServers := []map[string]any{
@@ -935,7 +924,7 @@ func TestJuicePublicRelaySkipsPrivateHostPeers(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	if hits := privateTargetHits.Load(); hits != 0 {
-		t.Fatalf("libjuice sent %d TURN CreatePermission/SendIndication packets to private host IP", hits)
+		t.Fatalf("libjuice sent %d TURN CreatePermission/SendIndication packets to private host IP (first=%v)", hits, firstPrivatePeer.Load())
 	}
 
 	_, _ = pA.rpc.Call("quit")
