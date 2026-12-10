@@ -72,6 +72,9 @@ namespace native_ice::bridge
     mLastEchoSent = now;
     mLastEchoReply = now;
     mLastRestart = now;
+    if (!mOfferer) {
+      return true;
+    }
     return CreateAndStartAgent();
   }
 
@@ -176,6 +179,15 @@ namespace native_ice::bridge
 
   void PeerSession::OnRemoteIceMsg(const netlink::CandidatesMessage& msg)
   {
+    if (mOfferer && mOfferCooldownUntil.has_value()) {
+      return;
+    }
+    if (!mOfferer && !GetAgent()) {
+      if (!CreateAndStartAgent()) {
+        Log("Peer " + std::to_string(mRemoteId) + " failed to start ICE agent on initial offer");
+        return;
+      }
+    }
     const bool ufragChanged = !mRemoteUfrag.empty() && !msg.ufrag.empty() && msg.ufrag != mRemoteUfrag;
     if (ufragChanged) {
       if (!mOfferer) {
@@ -240,10 +252,10 @@ namespace native_ice::bridge
 
   void PeerSession::PollUdpToIce()
   {
-    const auto agent = GetAgent();
-    if (mUdp == kInvalidSocket || !agent) {
+    if (mUdp == kInvalidSocket) {
       return;
     }
+    const auto agent = GetAgent();
     while (true) {
       sockaddr_in from{};
       socklen_t fromLen = sizeof(from);
@@ -268,13 +280,20 @@ namespace native_ice::bridge
       }
       if (n > 0) {
         const std::size_t pktSize = static_cast<std::size_t>(n) + 1;
-        agent->Send(mRecvBuf.data(), pktSize);
-        if (mDuplicateMs >= 0 && mConnected && !mUsingRelay) {
+        const auto now = std::chrono::steady_clock::now();
+        if (mConnected && agent && mOutboundCount > 0) {
+          FlushPendingOutbound(now);
+        }
+        const bool sent = (mConnected && agent && mOutboundCount == 0 && agent->Send(mRecvBuf.data(), pktSize));
+        if (!sent && mHasEverConnected) {
+          EnqueueOutbound(now, mRecvBuf.data(), pktSize);
+        }
+        if (sent && mDuplicateMs >= 0 && mConnected && !mUsingRelay) {
           if (mDuplicateMs == 0) {
             agent->Send(mRecvBuf.data(), pktSize);
           } else if (mDupCount < kMaxPendingDuplicates) {
             auto& slot = mPendingDuplicates[mDupTail];
-            slot.sendAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(mDuplicateMs);
+            slot.sendAt = now + std::chrono::milliseconds(mDuplicateMs);
             slot.pkt.assign(mRecvBuf.data(), mRecvBuf.data() + pktSize);
             mDupTail = (mDupTail + 1) % kMaxPendingDuplicates;
             ++mDupCount;
@@ -304,6 +323,7 @@ namespace native_ice::bridge
       if (nowConnected != mConnected) {
         mConnected = nowConnected;
         if (mConnected) {
+          mHasEverConnected = true;
           mLastEchoSent = now;
           mLastEchoReply = now;
           mHandshakeTimeout = kInitialHandshakeTimeout;
@@ -359,17 +379,42 @@ namespace native_ice::bridge
       }
     }
 
+    if (mOfferer && mOfferCooldownUntil.has_value()) {
+      if (now >= *mOfferCooldownUntil) {
+        mOfferCooldownUntil.reset();
+        RestartAgent(now, "handshake timeout");
+      }
+      return;
+    }
+
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking) &&
         (now - mLastOfferSent >= mHandshakeTimeout))
     {
-      RestartAgent(now, "handshake timeout");
+      Log("Peer " + std::to_string(mRemoteId) + " handshake timeout, re-offering in 5s");
+      std::shared_ptr<netlink::IceAgent> oldAgent;
+      {
+        std::lock_guard lock(mAgentMutex);
+        oldAgent = std::move(mAgent);
+      }
+      if (oldAgent) {
+        oldAgent->Close();
+      }
+      mHasLocalOffer = false;
+      mAwaitingRestartAnswer = false;
+      mDeferredRemoteMsg.reset();
+      mState = netlink::IceState::New;
       mHandshakeTimeout = std::min(mHandshakeTimeout * 2, kMaxHandshakeTimeout);
+      mOfferCooldownUntil = now + kReofferPause;
       return;
     }
 
     if (mSawEchoReply.exchange(false)) {
       mLastEchoReply = now;
+    }
+
+    if (const auto agent = GetAgent(); mConnected && agent && mOutboundCount > 0) {
+      FlushPendingOutbound(now);
     }
 
     if (const auto agent = GetAgent(); mOfferer && mConnected && agent) {
@@ -420,12 +465,63 @@ namespace native_ice::bridge
     if (mOfferer && !mConnected && mHasLocalOffer && mDeferredRemoteMsg.has_value()) {
       consider(mLastOfferSent + std::chrono::milliseconds(300));
     }
+    if (mOfferer && mOfferCooldownUntil.has_value()) {
+      consider(*mOfferCooldownUntil);
+    }
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking))
     {
       consider(mLastOfferSent + mHandshakeTimeout);
     }
     return earliest;
+  }
+
+  void PeerSession::ClearPendingOutbound()
+  {
+    mOutboundHead = 0;
+    mOutboundTail = 0;
+    mOutboundCount = 0;
+  }
+
+  void PeerSession::EnqueueOutbound(
+    std::chrono::steady_clock::time_point now,
+    const std::uint8_t* data,
+    std::size_t size
+  )
+  {
+    if (data == nullptr || size == 0) {
+      return;
+    }
+    if (mOutboundCount == kMaxPendingOutbound) {
+      mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
+      --mOutboundCount;
+    }
+    auto& slot = mPendingOutbound[mOutboundTail];
+    slot.queuedAt = now;
+    slot.pkt.assign(data, data + size);
+    mOutboundTail = (mOutboundTail + 1) % kMaxPendingOutbound;
+    ++mOutboundCount;
+  }
+
+  void PeerSession::FlushPendingOutbound(std::chrono::steady_clock::time_point now)
+  {
+    const auto agent = GetAgent();
+    if (!agent || !mConnected) {
+      return;
+    }
+    while (mOutboundCount > 0) {
+      const auto& slot = mPendingOutbound[mOutboundHead];
+      if (now - slot.queuedAt > kPendingOutboundTtl) {
+        mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
+        --mOutboundCount;
+        continue;
+      }
+      if (!agent->Send(slot.pkt.data(), slot.pkt.size())) {
+        break;
+      }
+      mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
+      --mOutboundCount;
+    }
   }
 
   void PeerSession::ClearPendingDuplicates()
@@ -438,6 +534,7 @@ namespace native_ice::bridge
   void PeerSession::Close()
   {
     ClearPendingDuplicates();
+    ClearPendingOutbound();
     // Destroy IceAgent first so libjuice's worker thread stops before closing mUdp or destroying queues.
     std::shared_ptr<netlink::IceAgent> agent;
     {

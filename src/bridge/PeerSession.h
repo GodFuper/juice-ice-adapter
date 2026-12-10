@@ -72,6 +72,9 @@ namespace native_ice::bridge
     void OnIceData(const std::uint8_t* data, std::size_t size);
     std::shared_ptr<netlink::IceAgent> GetAgent() const;
     void ClearPendingDuplicates();
+    void ClearPendingOutbound();
+    void EnqueueOutbound(std::chrono::steady_clock::time_point now, const std::uint8_t* data, std::size_t size);
+    void FlushPendingOutbound(std::chrono::steady_clock::time_point now);
     void Log(const std::string& message) const;
 
     std::int64_t mLocalId = 0;
@@ -99,8 +102,20 @@ namespace native_ice::bridge
 
     netlink::IceState mState = netlink::IceState::New;
     bool mConnected = false;
+    bool mHasEverConnected = false;
     bool mUsingRelay = false;
     int mDuplicateMs = -1;
+    struct PendingOutbound
+    {
+      std::chrono::steady_clock::time_point queuedAt{};
+      std::vector<std::uint8_t> pkt;
+    };
+    static constexpr std::size_t kMaxPendingOutbound = 32;
+    static constexpr std::chrono::milliseconds kPendingOutboundTtl{500};
+    std::array<PendingOutbound, kMaxPendingOutbound> mPendingOutbound;
+    std::size_t mOutboundHead = 0;
+    std::size_t mOutboundTail = 0;
+    std::size_t mOutboundCount = 0;
     struct PendingDuplicate
     {
       std::chrono::steady_clock::time_point sendAt{};
@@ -120,8 +135,10 @@ namespace native_ice::bridge
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};
     std::chrono::steady_clock::time_point mLastRestart{};
+    std::optional<std::chrono::steady_clock::time_point> mOfferCooldownUntil;
     static constexpr std::chrono::seconds kInitialHandshakeTimeout{6};
     static constexpr std::chrono::seconds kMaxHandshakeTimeout{24};
+    static constexpr std::chrono::seconds kReofferPause{5};
     std::chrono::seconds mHandshakeTimeout = kInitialHandshakeTimeout;
   };
 } // namespace native_ice::bridge

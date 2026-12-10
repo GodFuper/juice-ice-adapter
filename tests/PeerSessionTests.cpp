@@ -694,29 +694,38 @@ TEST(PeerSessionTests, OffererReoffersOnHandshakeTimeoutAndConvergesWithoutPingP
   ASSERT_TRUE(offerer.Start({}));
   ASSERT_TRUE(answerer.Start({}));
 
-  // Gather initial offer from A, but drop it (do not deliver to B).
+  // Gather initial offer from A, but drop it (do not deliver to B); B must stay silent.
   const auto gatherDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (std::chrono::steady_clock::now() < gatherDeadline && (offersA.empty() || answersB.empty())) {
+  while (std::chrono::steady_clock::now() < gatherDeadline && offersA.empty()) {
     const auto now = std::chrono::steady_clock::now();
     offerer.Tick(now);
     answerer.Tick(now);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_EQ(offersA.size(), 1u);
-  ASSERT_EQ(answersB.size(), 1u);
+  EXPECT_TRUE(answersB.empty());
 
-  // Advance simulated clock past the 6s initial handshake timeout -> offerer must re-offer.
+  // Advance simulated clock past the 6s initial handshake timeout -> enters 5s re-offer pause,
+  // then advance past the 5s pause -> offerer must re-offer.
   const auto afterTimeout = std::chrono::steady_clock::now() + std::chrono::seconds(7);
   offerer.Tick(afterTimeout);
+  const auto afterCooldown = afterTimeout + std::chrono::seconds(6);
+  offerer.Tick(afterCooldown);
   const auto reofferDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < reofferDeadline && offersA.size() < 2) {
-    offerer.Tick(afterTimeout);
+    offerer.Tick(afterCooldown);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_EQ(offersA.size(), 2u);
 
-  // Deliver offer 2 and answer 1, then simulate answerer restarting (new ufrag) -> must converge cleanly.
+  // Deliver offer 2 to B -> B now gathers and sends answer 1; deliver it to A.
   answerer.OnRemoteIceMsg(offersA[1]);
+  const auto answerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < answerDeadline && answersB.empty()) {
+    answerer.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(answersB.size(), 1u);
   offerer.OnRemoteIceMsg(answersB[0]);
 
   CandidatesMessage restartedAnswer = answersB[0];
@@ -787,16 +796,20 @@ TEST(PeerSessionTests, OffererConnectsImmediatelyWhenBrandNewAnswererSendsNewUfr
   ASSERT_TRUE(answerer1.Start({}));
 
   const auto initDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  bool deliveredInitialOffer = false;
   while (std::chrono::steady_clock::now() < initDeadline && (offersA.empty() || answersB1.empty())) {
     const auto now = std::chrono::steady_clock::now();
     offerer.Tick(now);
+    if (!offersA.empty() && !deliveredInitialOffer) {
+      deliveredInitialOffer = true;
+      answerer1.OnRemoteIceMsg(offersA[0]);
+    }
     answerer1.Tick(now);
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_EQ(offersA.size(), 1u);
   ASSERT_EQ(answersB1.size(), 1u);
   offerer.OnRemoteIceMsg(answersB1[0]);
-  answerer1.OnRemoteIceMsg(offersA[0]);
 
   const auto conn1Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < conn1Deadline && !(offerer.IsConnected() && answerer1.IsConnected())) {
@@ -808,9 +821,10 @@ TEST(PeerSessionTests, OffererConnectsImmediatelyWhenBrandNewAnswererSendsNewUfr
   ASSERT_TRUE(offerer.IsConnected());
   answerer1.Close();
 
-  // Brand new answerer starts from scratch and sends its offer (no prior ufrag).
+  // Brand new answerer starts from scratch and receives the offer, producing a new ufrag.
   PeerSession answerer2(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB2);
   ASSERT_TRUE(answerer2.Start({}));
+  answerer2.OnRemoteIceMsg(offersA[0]);
   const auto gather2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < gather2Deadline && answersB2.empty()) {
     answerer2.Tick(std::chrono::steady_clock::now());
@@ -827,7 +841,16 @@ TEST(PeerSessionTests, OffererConnectsImmediatelyWhenBrandNewAnswererSendsNewUfr
   ASSERT_EQ(offersA.size(), 2u);
   answerer2.OnRemoteIceMsg(offersA[1]);
 
-  // Must connect well under the 4s handshake timeout.
+  // Answerer2 restarts on offerer's new ufrag and sends answersB2[1]; deliver it to offerer.
+  const auto answer2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < answer2Deadline && answersB2.size() < 2) {
+    answerer2.Tick(std::chrono::steady_clock::now());
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(answersB2.size(), 2u);
+  offerer.OnRemoteIceMsg(answersB2[1]);
+
+  // Must connect well under the 6s handshake timeout.
   const auto conn2Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < conn2Deadline && !(offerer.IsConnected() && answerer2.IsConnected())) {
     const auto now = std::chrono::steady_clock::now();
